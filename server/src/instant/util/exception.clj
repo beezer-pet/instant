@@ -13,6 +13,7 @@
   (:import
    (dev.cel.runtime CelEvaluationException)
    (java.io IOException)
+   (java.nio.channels ClosedChannelException)
    (java.time Duration Instant)
    (org.postgresql.util PSQLException)))
 
@@ -537,6 +538,22 @@
 (defn throw-connection-closed! []
   (throw+ {::type ::connection-closed
            ::message "Connection is closed"}))
+
+(defn closed-channel?
+  "True when `e`, raised by a write to a socket, says the socket is closed."
+  [^IOException e]
+  (or (instance? ClosedChannelException e)
+      (when-let [msg (.getMessage e)]
+        (or
+         ;; ws channel is closed
+         ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/websockets/core/WebSocketMessages.java#L43
+         (.startsWith msg "UT002002")
+         ;; ws connection is broken
+         ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/websockets/core/WebSocketMessages.java#L118
+         (.startsWith msg "UT002027")
+         ;; generic channel is closed
+         ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/UndertowMessages.java#L167
+         (.startsWith msg "UT000041")))))
 ;; ----
 ;; Spec
 
@@ -803,3 +820,29 @@
       (:handling (ex-data cause)) (:handling (ex-data cause))
       (nil? (.getCause cause)) nil
       :else (recur (.getCause cause)))))
+
+(def handled-types
+  "Types of instant exceptions the server answers as the client's mistake or
+   as a client that has gone, not as a failure of its own."
+  (into bad-request-types #{::oauth-error ::socket-missing}))
+
+(defn handled-outcome
+  "The type and message of `t` when it is an outcome the server answers to
+   the client: an instant exception of one of `handled-types` in its causes,
+   or a closed channel, which is a `::connection-closed`. nil for anything
+   else."
+  [^Throwable t]
+  (cond
+    (and (instance? IOException t) (closed-channel? t))
+    {:type (name ::connection-closed)
+     :message (str t)}
+
+    ;; next.jdbc failed to roll back after the exception in `:handling`
+    (:rollback (ex-data t))
+    nil
+
+    :else
+    (let [{::keys [type message]} (some-> t find-instant-exception ex-data)]
+      (when (contains? handled-types type)
+        {:type (name type)
+         :message message}))))

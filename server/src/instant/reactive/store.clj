@@ -1654,20 +1654,9 @@
 ;; Websocket Helpers
 
 (defn throw-socket-error! [sess-id ^IOException e]
-  (let [msg (.getMessage e)]
-    (if (and msg
-             (or
-              ;; ws channel is closed
-              ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/websockets/core/WebSocketMessages.java#L43
-              (.startsWith msg "UT002002")
-              ;; ws connection is broken
-              ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/websockets/core/WebSocketMessages.java#L118
-              (.startsWith msg "UT002027")
-              ;; generic channel is closed
-              ;; https://github.com/undertow-io/undertow/blob/afb53dfe9ba5407fc7488b509ea03fe6e6bd7c8d/core/src/main/java/io/undertow/UndertowMessages.java#L167
-              (.startsWith msg "UT000041")))
-      (ex/throw-connection-closed!)
-      (ex/throw-socket-error! sess-id e))))
+  (if (ex/closed-channel? e)
+    (ex/throw-connection-closed!)
+    (ex/throw-socket-error! sess-id e)))
 
 (defn send-event! [store app-id sess-id event]
   (let [socket (:session/socket (session store sess-id))
