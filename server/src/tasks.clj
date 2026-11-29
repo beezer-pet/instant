@@ -2,11 +2,13 @@
   (:require [tool]
             [clojure.java.io :as io]
             [clojure.java.process :as process]
+            [clojure.tools.logging :as log]
             [instant.util.crypt :as crypt-util]
             [instant.config-edn :as config-edn]
             [instant.config :as config]
             [instant.config-app :as config-app]
             [instant.data.constants :refer [test-user-id]]
+            [instant.log-config :as log-config]
             [instant.jdbc.sql :as sql]
             [instant.model.app :as app-model]
             [instant.model.instant-user :as instant-user-model]
@@ -96,7 +98,7 @@
     (io/make-parents path)
     (crypt-util/register-aead)
     (crypt-util/register-signature)
-    (println "Writing config file to" path)
+    (log/info "Writing config file to" path)
     (spit path
           (pr-str
            {:aead-keyset {:encrypted? false
@@ -110,15 +112,24 @@
   (when-not (io/resource "config/override.edn")
     (generate-override-config nil)))
 
-(defn migrate-database []
+(defn migrate-database
+  "Runs golang-migrate and logs each line it writes."
+  []
   (config/init)
   (let [database-url (-> (config/get-aurora-config)
                          (jdbc-url)
-                         (jdbc-url->postgres-url {:sslmode "disable"}))]
-    (process/exec "migrate"
-                  "-database" database-url
-                  "-path" "resources/migrations"
-                  "up")))
+                         (jdbc-url->postgres-url {:sslmode "disable"}))
+        proc (process/start {:err :stdout}
+                            "migrate"
+                            "-database" database-url
+                            "-path" "resources/migrations"
+                            "up")]
+    (with-open [reader (io/reader (process/stdout proc))]
+      (doseq [line (line-seq reader)]
+        (log/info line)))
+    (let [exit @(process/exit-ref proc)]
+      (when-not (zero? exit)
+        (throw (ex-info (str "migrate failed with exit " exit) {:exit exit}))))))
 
 (def ^:private self-hosted-bundled-user-emails
   ["system-catalog-user@instantdb.com"
@@ -172,7 +183,7 @@
         (do
           (config-app/create! conn {:id config/instant-config-app-id
                                     :creator-id (:id user)})
-          (println "Created Instant Config for" (:email user)))
+          (log/info "Created Instant Config for" (:email user)))
 
         (not= (:creator_id app) (:id user))
         (do
@@ -180,20 +191,27 @@
            conn
            {:id config/instant-config-app-id
             :new-creator-id (:id user)})
-          (println "Changed Instant Config owner to" (:email user)))
+          (log/info "Changed Instant Config owner to" (:email user)))
 
         :else
-        (println "Instant Config is owned by" (:email user))))))
+        (log/info "Instant Config is owned by" (:email user))))))
 
 (defn bootstrap-for-oss
-  "Helper to setup everything the server needs for its initial run."
+  "Helper to setup everything the server needs for its initial run. It logs
+   as the server does, and exits the process when it fails."
   [_args]
-  (ensure-override-config)
-  (println "Migrating database")
-  (migrate-database)
-  (tracer/init)
+  (log-config/init)
   (try
-    (disable-self-hosted-bundled-user-logins!)
-    (bootstrap-config-app!)
-    (finally
-      (tracer/shutdown))))
+    (log/info "Bootstrapping self-hosted server...")
+    (ensure-override-config)
+    (log/info "Migrating database")
+    (migrate-database)
+    (tracer/init)
+    (try
+      (disable-self-hosted-bundled-user-logins!)
+      (bootstrap-config-app!)
+      (finally
+        (tracer/shutdown)))
+    (catch Throwable t
+      (log/error t "Error in bootstrap")
+      (System/exit 1))))

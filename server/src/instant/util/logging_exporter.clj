@@ -48,7 +48,7 @@
     (format "\033[1;38;5;%dm%s\033[0m" (colors i) s)))
 
 (defn colorize [color-f s]
-  (if (config/aws-env?)
+  (if config/use-logfmt?
     s
     (color-f s)))
 
@@ -96,7 +96,7 @@
   (let [k (str k)]
     (when-not (exclude? k)
       (.append sb (if (and (= k "exception.message")
-                           (not (config/aws-env?)))
+                           (not config/use-logfmt?))
                     (colorize error-color k)
                     k))
       (.append sb "=")
@@ -139,7 +139,7 @@
 
 (defn friendly-trace [trace-id]
   (if (seq trace-id)
-    (if (config/aws-env?)
+    (if config/use-logfmt?
       trace-id
       (subs trace-id 0 4))
     "unk"))
@@ -148,7 +148,7 @@
   (.replace s "\n" "\\\\n"))
 
 (def span-str
-  (if (config/aws-env?)
+  (if config/use-logfmt?
     (fn [^SpanData span]
       (let [attr-str (attr-str span)]
         (format "[%s/%s] %sms [%s] %s"
@@ -169,7 +169,7 @@
 (def app-id-attr-key (AttributeKey/stringKey "app_id"))
 
 (def exclude-span?
-  (if (config/aws-env?)
+  (if config/use-logfmt?
     (fn [^SpanData span]
       (let [n (.getName span)]
         (case n

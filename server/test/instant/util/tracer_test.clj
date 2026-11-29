@@ -2,14 +2,17 @@
   (:require
    [clojure.string :as string]
    [clojure.test :as test :refer [deftest is testing]]
+   [instant.config :as config]
    [instant.flags :as flags]
+   [instant.log-config :as log-config]
+   [instant.log-config-test :refer [fields-of parse-logfmt]]
    [instant.util.exception :as ex]
    [instant.util.logging-exporter :as logging-exporter]
    [instant.util.tracer :as tracer])
   (:import
    (ch.qos.logback.classic Level Logger)
    (ch.qos.logback.classic.spi ILoggingEvent)
-   (ch.qos.logback.core.read ListAppender)
+   (ch.qos.logback.core AppenderBase)
    (io.opentelemetry.api.trace Span Tracer)
    (io.opentelemetry.sdk.common CompletableResultCode)
    (io.opentelemetry.sdk.trace SdkTracerProvider)
@@ -77,9 +80,11 @@
 
 (defn logged
   "Records `exception` on a span as the span it escapes, with the span log
-   off as on a self-hosted server, and returns the span's trace id, the
-   events the tracer logged for it and the exported span."
-  [exception]
+   off as on a self-hosted server and the log as logfmt or not by
+   `logfmt?`, and returns the span's trace id, the events the tracer logged
+   for it, each with the fields of its logfmt line, encoded as the logfmt
+   console appender would encode it, and the exported span."
+  [logfmt? exception]
   (let [exported (atom [])
         provider (-> (SdkTracerProvider/builder)
                      (.addSpanProcessor (SimpleSpanProcessor/create
@@ -87,19 +92,28 @@
                      (.build))
         span (start-span (.get provider "test") "test-span")
         trace-id (.getTraceId (.getSpanContext span))
+        thread (.getName (Thread/currentThread))
+        events (atom [])
         ^Logger logger (LoggerFactory/getLogger "instant.util.tracer")
-        appender (doto (ListAppender.) (.start))]
+        appender (doto (proxy [AppenderBase] []
+                         (append [^ILoggingEvent event]
+                           (when (= thread (.getThreadName event))
+                             (swap! events conj
+                                    {:event event
+                                     :bytes (log-config/event->logfmt-bytes event)}))))
+                   (.start))]
     (.addAppender logger appender)
     (.setAdditive logger false)
     (try
-      (with-redefs [logging-exporter/log-spans? false]
+      (with-redefs [logging-exporter/log-spans? false
+                    config/use-logfmt? logfmt?]
         (binding [test/*report-counters* nil]
           (tracer/add-exception! span exception {:escaping? true})))
       (.end span)
       {:trace-id trace-id
-       :events (filterv (fn [event]
-                          (= trace-id (get (key-values event) "trace_id")))
-                        (.-list appender))
+       :events (mapv (fn [{:keys [bytes] :as e}]
+                       (merge e (fields-of bytes)))
+                     @events)
        :span (first @exported)}
       (finally
         (.detachAppender logger appender)
@@ -113,7 +127,8 @@
   (caught #(ex/assert-permitted! :perms-pass? ["books" :object] false)))
 
 (deftest a-handled-outcome-is-one-line
-  (doseq [[label exception type message]
+  (doseq [logfmt? [false true]
+          [label exception type message]
           [["a refused write" (refused)
             "permission-denied" "Permission denied: not perms-pass?"]
            ["a message with a newline"
@@ -129,21 +144,23 @@
            ["a closed channel"
             (ClosedChannelException.)
             "connection-closed" "java.nio.channels.ClosedChannelException"]]]
-    (testing label
-      (let [{:keys [events trace-id ^SpanData span]} (logged exception)
-            [^ILoggingEvent event] events
-            line (.getFormattedMessage event)]
+    (testing (str label (if logfmt? ", logfmt" ", pattern"))
+      (let [{:keys [events trace-id ^SpanData span]} (logged logfmt? exception)
+            [{:keys [^ILoggingEvent event fields]}] events]
         (is (= 1 (count events)))
         (is (= Level/INFO (.getLevel event)))
         (is (nil? (.getThrowableProxy event)))
-        (is (not (string/includes? line "\n")))
-        (is (string/includes? line (str "instant_type=" type)))
-        (is (string/includes? line (str "trace_id=" trace-id)))
-        (is (string/includes? line (-> message
-                                       (string/replace "\n" "\\n")
-                                       (string/replace "\"" "\\\""))))
-        (is (= {"instant_type" type "trace_id" trace-id}
-               (key-values event)))
+        (is (= {"instant_type" type} (key-values event)))
+        (testing "and the logfmt line has its type and trace id as fields"
+          (is (= ["INFO" type trace-id]
+                 (map fields ["level" "instant_type" "trace_id"]))))
+        (if logfmt?
+          (is (= message (fields "message")))
+          (testing "and the message holds its type, message and trace id"
+            (is (= [["instant_type" type]
+                    ["exception_message" message]
+                    ["trace_id" trace-id]]
+                   (parse-logfmt (.getFormattedMessage event))))))
         (testing "and the span keeps the exception"
           (is (= [exception]
                  (keep (fn [e]
@@ -152,8 +169,10 @@
                        (.getEvents span)))))))))
 
 (deftest a-failure-keeps-its-trace
-  (doseq [[label exception]
+  (doseq [logfmt? [false true]
+          [label exception]
           [["an unknown exception" (Exception. "boom")]
+           ["an exception without a message" (NullPointerException.)]
            ["an error" (AssertionError. "boom")]
            ["an instant exception of no handled type"
             (caught #(ex/throw+ {::ex/type ::ex/sql-exception
@@ -163,11 +182,20 @@
            ["a failed rollback after a refused write"
             (ex-info "Unable to rollback transaction"
                      {:rollback (Exception. "connection lost") :handling (refused)})]]]
-    (testing label
-      (let [{:keys [events trace-id]} (logged exception)
-            [^ILoggingEvent event] events]
+    (testing (str label (if logfmt? ", logfmt" ", pattern"))
+      (let [{:keys [events trace-id]} (logged logfmt? exception)
+            [{:keys [^ILoggingEvent event fields]}] events
+            class-name (.getName (class exception))]
         (is (= 1 (count events)))
         (is (= Level/ERROR (.getLevel event)))
-        (is (= (.getName (class exception))
-               (some-> event .getThrowableProxy .getClassName)))
-        (is (= {"trace_id" trace-id} (key-values event)))))))
+        (is (= class-name (some-> event .getThrowableProxy .getClassName)))
+        (is (= {} (key-values event)))
+        (testing "and the logfmt line has its trace id and its whole trace"
+          (is (= ["ERROR" trace-id class-name]
+                 (map fields ["level" "trace_id" "exception_type"])))
+          (is (string/starts-with? (fields "exception_stacktrace")
+                                   (str exception "\n\tat "))))
+        (is (= (if logfmt?
+                 (or (.getMessage ^Throwable exception) class-name)
+                 (str "trace_id=" trace-id))
+               (fields "message")))))))

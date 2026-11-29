@@ -202,6 +202,25 @@ curl -fsS https://api.myinstant.com/health/system
 A healthy backend returns `{"wal":"ok"}`. Alert on non-200 responses and any
 other body.
 
+### Run as production
+
+Set `INSTANT_SELF_HOSTED_PRODUCTION` to `true` for a server that runs as
+production:
+
+```yaml {%lineHighlight="3"%}
+server:
+  environment:
+    INSTANT_SELF_HOSTED_PRODUCTION: 'true'
+```
+
+The server then writes its log as logfmt, one line per event with its `level`,
+`message`, `logger`, `thread` and `timestamp`, the `trace_id` of the span it
+was written in, and for an exception its `exception_type`, `exception_message`
+and whole `exception_stacktrace` as one value. While `INSTANT_LOG_SPANS` is not
+`false`, the spans it logs are lines too, with their `trace_id`, `span_id`,
+`name`, `duration_ms`, attributes and `timestamp`. Without the setting, a line
+is the bare message and an exception's trace takes many lines.
+
 ### Horizontal scaling
 
 A multi-server Instant deployment requires more than increasing the number of containers. Every server must share the same configuration, discover the other servers, and communicate over the Hazelcast and gRPC ports. Docker Swarm provides this through its built-in service discovery. Kubernetes, ECS, and other platforms must provide an equivalent mechanism.

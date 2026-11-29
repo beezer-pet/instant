@@ -168,28 +168,35 @@
 (defn- log-exception!
   "An outcome the server answers to the client is one line at info with its
    type, message and trace id; anything else is logged at error with its
-   trace. The handled line's type and every line's trace id are also
-   key-value pairs of the event."
+   trace. The handled line's type is a key-value pair of the event. Both are
+   logged inside `span`, whose trace id the logfmt encoder writes; with the
+   pattern `%msg%n` the message holds the trace id, and the handled line's
+   type and message."
   [^Span span ^Throwable exception]
   (let [trace-id (.getTraceId (.getSpanContext span))
         ;; instant.util.exception requires this namespace
         handled-outcome (requiring-resolve 'instant.util.exception/handled-outcome)]
-    (if-let [{:keys [^String type message]} (handled-outcome exception)]
-      (let [sb (StringBuilder.)]
-        (.append sb "instant_type=")
-        (logfmt/append-logfmt-string sb type)
-        (.append sb " exception_message=")
-        (logfmt/append-logfmt-string sb (logging-exporter/truncate message))
-        (.append sb " trace_id=")
-        (.append sb trace-id)
-        (-> (.atInfo exception-logger)
-            (.addKeyValue "instant_type" type)
-            (.addKeyValue "trace_id" trace-id)
-            (.log (.toString sb))))
-      (-> (.atError exception-logger)
-          (.setCause exception)
-          (.addKeyValue "trace_id" trace-id)
-          (.log (str "trace_id=" trace-id))))))
+    (binding [*span* span]
+      (if-let [{:keys [^String type message]} (handled-outcome exception)]
+        (let [message (logging-exporter/truncate message)]
+          (-> (.atInfo exception-logger)
+              (.addKeyValue "instant_type" type)
+              (.log (if config/use-logfmt?
+                      ^String message
+                      (let [sb (StringBuilder.)]
+                        (.append sb "instant_type=")
+                        (logfmt/append-logfmt-string sb type)
+                        (.append sb " exception_message=")
+                        (logfmt/append-logfmt-string sb message)
+                        (.append sb " trace_id=")
+                        (.append sb trace-id)
+                        (.toString sb))))))
+        (-> (.atError exception-logger)
+            (.setCause exception)
+            (.log (if config/use-logfmt?
+                    ^String (logging-exporter/truncate
+                             (or (.getMessage exception) (.getName (class exception))))
+                    (str "trace_id=" trace-id))))))))
 
 (defn- add-exception-data!
   [^Span span

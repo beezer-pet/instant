@@ -51,7 +51,19 @@
 (defn aws-env? []
   (contains? #{:prod :staging} (get-env)))
 
-(def use-logfmt? (aws-env?))
+(def self-hosted-production-env (System/getenv "INSTANT_SELF_HOSTED_PRODUCTION"))
+
+(defn self-hosted-production?
+  "True on a self-hosted server run as production
+   (INSTANT_SELF_HOSTED_PRODUCTION=true). `get-env` does not follow it:
+   :prod and :staging are Instant's own deployment on AWS."
+  []
+  (= "true" self-hosted-production-env))
+
+(def use-logfmt?
+  "The log is logfmt and the span printer writes as in production: on
+   Instant's AWS deployment and on a self-hosted server run as production."
+  (or (aws-env?) (self-hosted-production?)))
 
 (def instant-config-app-id
   #uuid "24a4d71b-7bb2-4630-9aee-01146af26239")

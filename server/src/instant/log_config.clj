@@ -11,43 +11,27 @@
    call. The XML config still loads first (logback initializes on its own);
    we replace the encoder right after."
   (:require
+   [clojure.string :as string]
    [instant.config :as config]
-   [instant.util.logfmt :as logfmt])
+   [instant.util.logfmt :as logfmt]
+   [instant.util.tracer :as tracer])
   (:import
    (ch.qos.logback.classic Level Logger LoggerContext)
    (ch.qos.logback.classic.encoder PatternLayoutEncoder)
    (ch.qos.logback.classic.jul LevelChangePropagator)
-   (ch.qos.logback.classic.spi ILoggingEvent IThrowableProxy StackTraceElementProxy)
+   (ch.qos.logback.classic.spi ILoggingEvent IThrowableProxy ThrowableProxyUtil)
    (ch.qos.logback.core ConsoleAppender)
    (ch.qos.logback.core.encoder Encoder EncoderBase)
    (java.nio.charset StandardCharsets)
    (java.time Instant)
    (org.slf4j LoggerFactory)
-   (org.slf4j.bridge SLF4JBridgeHandler)))
+   (org.slf4j.bridge SLF4JBridgeHandler)
+   (org.slf4j.event KeyValuePair)))
 
 (set! *warn-on-reflection* true)
 
 ;; ------
 ;; logfmt encoder
-
-(defn append-throwable!
-  "Format `t` (and its cause chain) into `sb` Java-style:
-   `class: message\\n\\tat frame\\n\\tat frame\\nCaused by: ...`
-   `depth` caps the cause chain to guard against pathological self-references."
-  [^StringBuilder sb ^IThrowableProxy t ^long depth]
-  (when (< depth 10)
-    (.append sb (.getClassName t))
-    (when-let [msg (.getMessage t)]
-      (.append sb ": ")
-      (.append sb msg))
-    (let [frames (.getStackTraceElementProxyArray t)
-          n (alength frames)]
-      (dotimes [i n]
-        (.append sb "\n\t")
-        (.append sb (.getSTEAsString ^StackTraceElementProxy (aget frames i)))))
-    (when-let [cause (.getCause t)]
-      (.append sb "\nCaused by: ")
-      (append-throwable! sb cause (inc depth)))))
 
 (defn event->logfmt-bytes ^bytes [^ILoggingEvent event]
   (let [sb (StringBuilder. 256)]
@@ -56,7 +40,16 @@
     (.append sb " message=")
     (logfmt/append-logfmt-string sb (.getFormattedMessage event))
     (.append sb " logger=")
-    (.append sb (.getLoggerName event))
+    (logfmt/append-logfmt-string sb (.getLoggerName event))
+    ;; The console appender encodes on the thread that logs, inside its span.
+    (when-let [trace-id (tracer/current-trace-id)]
+      (.append sb " trace_id=")
+      (.append sb trace-id))
+    (doseq [^KeyValuePair kv (.getKeyValuePairs event)]
+      (.append sb \space)
+      (logfmt/append-logfmt-key sb (.-key kv))
+      (.append sb \=)
+      (logfmt/append-logfmt-string sb (str (.-value kv))))
     (when-let [^IThrowableProxy t (.getThrowableProxy event)]
       ;; Same field set the span exporter emits (it rewrites OTel's
       ;; `exception.*` keys to underscored form via `append-logfmt-key`),
@@ -67,9 +60,7 @@
         (.append sb " exception_message=")
         (logfmt/append-logfmt-string sb msg))
       (.append sb " exception_stacktrace=")
-      (let [trace-sb (StringBuilder. 1024)]
-        (append-throwable! trace-sb t 0)
-        (logfmt/append-logfmt-string sb (.toString trace-sb))))
+      (logfmt/append-logfmt-string sb (string/trimr (ThrowableProxyUtil/asString t))))
     (.append sb " thread=")
     (logfmt/append-logfmt-string sb (.getThreadName event))
     (.append sb " timestamp=")
@@ -79,11 +70,14 @@
     (.getBytes (.toString sb) StandardCharsets/UTF_8)))
 
 (defn logfmt-encoder
-  "A logback Encoder that emits one logfmt line per event. Exceptions are
-   emitted as `exception_type=<class> exception_message=<msg>
-   exception_stacktrace=<full Java-style trace>`, with the trace and message
-   escaped as logfmt quoted strings so embedded newlines stay inside one
-   logfmt value and line-oriented parsing is preserved."
+  "A logback Encoder that emits one logfmt line per event. An event logged
+   inside a span carries the span's `trace_id`, as the span lines do, and
+   each key-value pair of the event is a field. Exceptions are emitted as
+   `exception_type=<class> exception_message=<msg>
+   exception_stacktrace=<trace>`, the trace as the pattern encoder prints
+   it, an `ex-info`'s data among it, with the trace and message escaped as
+   logfmt quoted strings so embedded newlines stay inside one logfmt value
+   and line-oriented parsing is preserved."
   ^EncoderBase []
   (proxy [EncoderBase] []
     (encode [^ILoggingEvent event]

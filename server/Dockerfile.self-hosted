@@ -55,6 +55,9 @@ JAVA_FLAGS="${JAVA_OPTS} \
     --add-opens java.base/sun.nio.ch=ALL-UNNAMED \
     --add-opens java.management/sun.management=ALL-UNNAMED \
     --add-opens jdk.management/com.sun.management.internal=ALL-UNNAMED \
+    --enable-native-access=ALL-UNNAMED \
+    --enable-final-field-mutation=ALL-UNNAMED \
+    --sun-misc-unsafe-memory-access=allow \
     -Djava.awt.headless=true \
     -server"
 
@@ -68,13 +71,11 @@ if [ "${1:-}" = "generate-override-config" ]; then
     exit 0
 fi
 
-echo "Bootstrapping self-hosted server..."
 java ${JAVA_FLAGS} \
     -cp resources:target/instant-standalone.jar \
     clojure.main \
     -e "(require 'tasks) (tasks/bootstrap-for-oss nil)"
 
-echo "Starting server..."
 exec java ${JAVA_FLAGS} \
     -cp resources:target/instant-standalone.jar \
     instant.core
