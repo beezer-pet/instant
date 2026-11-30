@@ -64,8 +64,10 @@ function entity<Attrs extends AttrsDefs>(
   return new EntityDef(attrs, {});
 }
 
+// NoInfer stops StringEnum being inferred from the attribute map's `any`:
+// with no type argument it is `string`.
 function string<StringEnum extends string = string>(): DataAttrDef<
-  StringEnum,
+  NoInfer<StringEnum>,
   true,
   false
 > {
