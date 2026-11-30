@@ -1,7 +1,7 @@
 # getadb
 
 This directory backs the **[getadb.com](https://getadb.com)**. It's hosted in the same
-Next.js app as `instantdb.com`. Our `middleware.ts` detects requests
+Next.js app as `instantdb.com`. Our `proxy.ts` detects requests
 to a `getadb.*` host and rewrites them under this folder.
 
 ## Local development

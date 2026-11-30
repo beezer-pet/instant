@@ -43,8 +43,7 @@ const nextConfig = {
     }
 
     // Auto-inject og:image metadata for docs pages.
-    // The markdoc loader generates:
-    //   export const metadata = frontmatter.nextjs?.metadata;
+    // The markdoc loader generates the metadata export from the frontmatter.
     // We replace it with a version that merges in the og:image
     // based on the file path, so doc authors don't have to.
     config.module.rules.push({

@@ -1,5 +1,6 @@
 // Post-processes markdoc loader output for docs pages to auto-inject og:image.
-// The markdoc loader generates: export const metadata = frontmatter.nextjs?.metadata;
+// The markdoc loader generates the page's frontmatter metadata as a literal:
+//   export const metadata = {"title":"..."};
 // We replace it so the og:image is derived from the file path automatically.
 module.exports = function docsOgMetadataLoader(source) {
   // Extract filepath from the generated code
@@ -15,14 +16,18 @@ module.exports = function docsOgMetadataLoader(source) {
       .replace(/\/?\[{1,2}\.{3}\w+\]{1,2}/, '')
       .replace(/(^|\/)page\.md$/, '') || 'index';
 
-  return source.replace(
-    'export const metadata = frontmatter.nextjs?.metadata;',
-    `export const metadata = {
-  ...frontmatter.nextjs?.metadata,
+  const metadataExport = /^export const metadata = /m;
+  if (!metadataExport.test(source)) {
+    throw new Error(`${filepath}: no metadata export to add the og:image to`);
+  }
+
+  return `${source.replace(metadataExport, 'const frontmatterMetadata = ')}
+export const metadata = {
+  ...frontmatterMetadata,
   openGraph: {
-    ...frontmatter.nextjs?.metadata?.openGraph,
+    ...frontmatterMetadata?.openGraph,
     images: ["/api/docs-og?slug=${slug}"],
   },
-};`,
-  );
+};
+`;
 };

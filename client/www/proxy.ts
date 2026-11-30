@@ -6,7 +6,7 @@ const GETADB_HOSTS = new Set([
   'getadb.localhost',
 ]);
 
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
   const host = (request.headers.get('host') ?? '').split(':')[0];
   if (!GETADB_HOSTS.has(host)) return NextResponse.next();
 
@@ -32,7 +32,7 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   // Skip Next internals, API routes, and top-level /public/ asset folders so
-  // middleware doesn't rewrite their paths under /getadb/* on the getadb host.
+  // the proxy doesn't rewrite their paths under /getadb/* on the getadb host.
   matcher: [
     '/((?!_next|api|fonts|img|audio|marketing|posts|readmes|video-previews|llm-rules).*)',
   ],
