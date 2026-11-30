@@ -10,7 +10,6 @@ import React, {
 
 import { StyleMe } from '@lib/components/StyleMe';
 import type { HasDefault, WithDefaults, WithOptional } from '@lib/types';
-import { config } from '@lib/config';
 import { ExplorerLayout } from './explorer-layout';
 import { useSchemaQuery } from '@lib/hooks/explorer';
 import { useStableDB } from '@lib/hooks/useStableDB';
@@ -30,8 +29,8 @@ export type SetExplorerState = (
 interface ExplorerProps {
   appId: string;
   adminToken: string;
-  apiURI: HasDefault<string>;
-  websocketURI: HasDefault<string>;
+  apiURI: string;
+  websocketURI: string;
   darkMode: HasDefault<boolean>;
 
   className?: string;
@@ -114,8 +113,6 @@ const fillPropsWithDefaults = (
   const controlled = isControlled(input);
   return {
     ...input,
-    apiURI: input.apiURI || config.apiURI,
-    websocketURI: input.websocketURI || config.websocketURI,
     darkMode: input.darkMode === undefined ? false : input.darkMode,
     // In controlled mode, use the provided state (even if null)
     // In uncontrolled mode, use the internal state
@@ -176,6 +173,12 @@ export const Explorer = (_props: WithOptional<ExplorerProps>) => {
   }
   if (!props.appId) {
     throw new Error('appId is required for explorer');
+  }
+  if (!props.apiURI) {
+    throw new Error('apiURI is required for explorer');
+  }
+  if (!props.websocketURI) {
+    throw new Error('websocketURI is required for explorer');
   }
 
   // inside the component avoid setting explorer state directly

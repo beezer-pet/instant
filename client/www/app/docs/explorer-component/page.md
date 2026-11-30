@@ -18,6 +18,8 @@ function App() {
         className="h-full"
         useShadowDOM={false}
         darkMode={false}
+        apiURI={'http://localhost:8888'}
+        websocketURI={'ws://localhost:8888/runtime/session'}
         appId={import.meta.env.VITE_INSTANT_APP_ID}
         adminToken={import.meta.env.VITE_INSTANT_ADMIN_TOKEN}
       />
@@ -78,6 +80,8 @@ function App() {
       <Explorer
         className="h-full"
         useShadowDOM // this prop automatically applies styles
+        apiURI={'http://localhost:8888'}
+        websocketURI={'ws://localhost:8888/runtime/session'}
         appId={import.meta.env.VITE_INSTANT_APP_ID}
         adminToken={import.meta.env.VITE_INSTANT_ADMIN_TOKEN}
       />

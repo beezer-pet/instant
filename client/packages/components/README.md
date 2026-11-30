@@ -35,6 +35,8 @@ function App() {
         className="h-full"
         useShadowDOM
         darkMode={false}
+        apiURI={'http://localhost:8888'}
+        websocketURI={'ws://localhost:8888/runtime/session'}
         appId={import.meta.env.VITE_INSTANT_APP_ID}
         adminToken={import.meta.env.VITE_INSTANT_ADMIN_TOKEN}
       />

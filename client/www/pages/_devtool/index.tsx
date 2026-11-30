@@ -494,7 +494,13 @@ function DevtoolContent({
   return (
     <>
       {tab === 'explorer' ? (
-        <Explorer useShadowDOM={false} adminToken={adminToken} appId={appId} />
+        <Explorer
+          useShadowDOM={false}
+          apiURI={config.apiURI}
+          websocketURI={config.websocketURI}
+          adminToken={adminToken}
+          appId={appId}
+        />
       ) : tab === 'sandbox' ? (
         <div className="w-full min-w-[960px]">
           <Sandbox

@@ -1,25 +1,5 @@
 export const isBrowser = typeof window != 'undefined';
 
-const devBackend = getLocal('devBackend');
-
-let localPort = '8888';
-
-if (devBackend && isBrowser) {
-  const portOverride = new URL(location.href).searchParams.get('port');
-  if (portOverride) {
-    localPort = portOverride;
-  }
-}
-
-export const config = {
-  apiURI: getLocal('devBackend')
-    ? `http://localhost:${localPort}`
-    : `https://api.instantdb.com`,
-  websocketURI: getLocal('devBackend')
-    ? `ws://localhost:${localPort}/runtime/session`
-    : `wss://api.instantdb.com/runtime/session`,
-};
-
 export const isTouchDevice =
   typeof window !== 'undefined' && 'ontouchstart' in window;
 

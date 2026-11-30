@@ -1,12 +1,19 @@
 'use client';
 
 import { Explorer, Toaster } from '@instantdb/components';
+import config from '../../config';
 import { useEphemeralApp } from '../../hooks/useEphemeralApp';
 
 function Main({ appId, adminToken }: { appId: string; adminToken: string }) {
   return (
     <div className="min-h-screen">
-      <Explorer appId={appId} adminToken={adminToken} useShadowDOM={true} />
+      <Explorer
+        appId={appId}
+        adminToken={adminToken}
+        apiURI={config.apiURI}
+        websocketURI={config.websocketURI}
+        useShadowDOM={true}
+      />
       <Toaster />
     </div>
   );
