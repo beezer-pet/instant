@@ -81,6 +81,6 @@
     "@instantdb/core": "workspace:*",
     "@instantdb/react-common": "workspace:*",
     "@instantdb/version": "workspace:*",
-    "eventsource": "^4.0.0"
+    "eventsource": "^5.1.5"
   }
 }
