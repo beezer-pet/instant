@@ -572,8 +572,8 @@ importers:
         specifier: workspace:*
         version: link:../version
       mutative:
-        specifier: ^1.0.10
-        version: 1.1.0
+        specifier: ^2.0.2
+        version: 2.0.2
       uuid:
         specifier: ^11.1.0
         version: 11.1.0
@@ -14102,6 +14102,10 @@ packages:
 
   mutative@1.1.0:
     resolution: {integrity: sha512-2PJADREjOusk3iJkD3rXV2YjAxTuaLxdfqtqTEt6vcY07LtEBR1seHuBHXWEIuscqRDGvbauYPs+A4Rj/KTczQ==}
+    engines: {node: '>=14.0'}
+
+  mutative@2.0.2:
+    resolution: {integrity: sha512-9mlCkp5FQ6eZ5LuKWVEgcrfhcm5P13jqPebLimb2OKGoziBOUzes8D3spqZ4WIOugAv9ZQMDNwh0LBueVGoYEg==}
     engines: {node: '>=14.0'}
 
   mute-stream@1.0.0:
@@ -34581,6 +34585,8 @@ snapshots:
   multipasta@0.2.7: {}
 
   mutative@1.1.0: {}
+
+  mutative@2.0.2: {}
 
   mute-stream@1.0.0: {}
 

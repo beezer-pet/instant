@@ -75,7 +75,7 @@
   },
   "dependencies": {
     "@instantdb/version": "workspace:*",
-    "mutative": "^1.0.10",
+    "mutative": "^2.0.2",
     "uuid": "^11.1.0"
   },
   "msw": {

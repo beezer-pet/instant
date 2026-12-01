@@ -21,5 +21,7 @@ export default defineConfig({
   },
   define: {
     'process.env': {},
+    // process.env is empty, so mutative runs its development checks
+    'process.env.NODE_ENV': 'undefined',
   },
 });
