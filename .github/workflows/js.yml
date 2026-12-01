@@ -127,7 +127,7 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 26.13.1
           package-manager-cache: false
 
       - name: Get pnpm cache directory path
@@ -199,7 +199,7 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 26.13.1
           package-manager-cache: false
 
       - name: Get pnpm cache directory path
@@ -242,7 +242,7 @@ jobs:
     - name: Setup Node.js environment
       uses: actions/setup-node@v5
       with:
-        node-version: 24
+        node-version: 26.13.1
         package-manager-cache: false
 
     - name: Get pnpm cache directory path
@@ -314,7 +314,7 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 26.13.1
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
 
@@ -406,7 +406,7 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 26.13.1
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
 
@@ -474,7 +474,7 @@ jobs:
     - name: Setup Node.js environment
       uses: actions/setup-node@v5
       with:
-        node-version: 24
+        node-version: 26.13.1
         package-manager-cache: false
 
     - name: Get pnpm cache directory path
@@ -579,7 +579,7 @@ jobs:
     - name: Setup Node.js environment
       uses: actions/setup-node@v5
       with:
-        node-version: 24
+        node-version: 26.13.1
         package-manager-cache: false
     - name: Get pnpm cache directory path
       id: pnpm-cache-dir-path
@@ -634,7 +634,7 @@ jobs:
     - name: Setup Node.js environment
       uses: actions/setup-node@v5
       with:
-        node-version: 24
+        node-version: 26.13.1
         package-manager-cache: false
 
     - name: Get pnpm cache directory path

@@ -77,7 +77,7 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 26.13.1
           package-manager-cache: false
 
       - name: Install dependencies
@@ -235,13 +235,10 @@ jobs:
       - name: Setup Node.js environment
         uses: actions/setup-node@v5
         with:
-          node-version: 24
+          # Its npm is past 11.5.1, which trusted publishing needs.
+          node-version: 26.13.1
           package-manager-cache: false
           registry-url: "https://registry.npmjs.org"
-
-      # Trusted publishing needs npm 11.5.1 or later.
-      - name: Update npm
-        run: npm install -g npm@^11.5.1
 
       # Dependencies first, in the order prepare-release.mjs worked out.
       - name: Publish
