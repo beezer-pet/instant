@@ -4,13 +4,13 @@ import Link from 'next/link';
 import { MainNav } from '@/components/marketingUi';
 import { TopWash } from '@/components/new-landing/TopWash';
 import ReactMarkdown, { Components } from 'react-markdown';
-import { Fence } from '@/components/ui';
+import { Fence, type FenceLanguage } from '@/components/ui';
 import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
 import { youtubeParams, youtubePattern } from '@/lib/videos';
 import { ArrowLeftIcon } from '@heroicons/react/24/solid';
-import { isValidElement } from 'react';
+import { isValidElement, type ReactNode } from 'react';
 import type { ExampleApp } from '@/lib/examples/server';
 import RatingBox from '@/components/docs/RatingBox';
 import { Footer } from '@/components/new-landing/Footer';
@@ -86,7 +86,11 @@ function MarkdownContent({ content }: { content: string }) {
           },
 
           pre(props) {
-            if (!isValidElement(props.children)) {
+            if (
+              !isValidElement<{ className?: string; children?: ReactNode }>(
+                props.children,
+              )
+            ) {
               return <pre {...props} />;
             }
             const language =
@@ -97,7 +101,7 @@ function MarkdownContent({ content }: { content: string }) {
             return (
               <Fence
                 code={String(props.children.props.children).replace(/\n$/, '')}
-                language={language}
+                language={language as FenceLanguage}
                 style={{ backgroundColor: '#faf8f5' }}
               ></Fence>
             );

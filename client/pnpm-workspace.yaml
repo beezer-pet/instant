@@ -20,8 +20,8 @@ allowBuilds:
 # The loader names the build of the editor that the dashboard fetches from the
 # CDN, and www's Monaco hooks are typed against this monaco-editor.
 overrides:
-  '@monaco-editor/loader': 1.4.0
-  '@monaco-editor/react': 4.6.0
+  '@monaco-editor/loader': 1.5.0
+  '@monaco-editor/react': 4.7.0
   monaco-editor: 0.52.2
 
 # In minutes: no version younger than 14 days is resolved or installed.

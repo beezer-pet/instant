@@ -9,7 +9,7 @@ import {
 } from './BucketComponents';
 import { Estimator } from './Estimator';
 
-const DEMO_RENDER_FNs: Record<string, () => JSX.Element> = {
+const DEMO_RENDER_FNs: Record<string, () => React.JSX.Element> = {
   'intro-try-sketch': () => (
     <Estimator
       initialColumns={5437}

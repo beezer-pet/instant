@@ -220,7 +220,7 @@ export function LogoType({
 
 function ProductDropdownDesktop() {
   const [isOpen, setIsOpen] = useState(false);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout>>();
+  const timeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const open = () => {
     if (timeoutRef.current != null) clearTimeout(timeoutRef.current);

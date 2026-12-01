@@ -21,7 +21,7 @@ export default function InstantTopics() {
   );
 
   const elRefsRef = useRef<{
-    [k: string]: RefObject<HTMLDivElement>;
+    [k: string]: RefObject<HTMLDivElement | null>;
   }>(refsInit());
 
   return (

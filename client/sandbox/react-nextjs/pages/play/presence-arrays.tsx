@@ -59,7 +59,7 @@ const SelectionArea: FC<{ area: Dimension | null; color?: string }> = ({
 };
 
 const useSelectionArea = (
-  canvasRef: React.RefObject<HTMLDivElement>,
+  canvasRef: React.RefObject<HTMLDivElement | null>,
 ): Dimension | null => {
   const [selectionArea, setSelectionArea] = useState<Dimension | null>(null);
   const selectionStateStart = useRef<Point | null>(null);

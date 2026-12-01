@@ -18,9 +18,9 @@ import {
   Demos as ArchitectureDemos,
   type DemoState,
 } from '@/components/essays/architecture/Demos';
-import { Fence } from '@/components/ui';
+import { Fence, type FenceLanguage } from '@/components/ui';
 import { muxPattern, youtubeParams, youtubePattern } from '@/lib/videos';
-import { isValidElement, useState } from 'react';
+import { isValidElement, useState, type ReactNode } from 'react';
 import ReactMarkdown, { Components } from 'react-markdown';
 import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
@@ -135,7 +135,11 @@ export function EssayMarkdown({
             return <a {...props} />;
           },
           pre(props) {
-            if (!isValidElement(props.children)) {
+            if (
+              !isValidElement<{ className?: string; children?: ReactNode }>(
+                props.children,
+              )
+            ) {
               return <pre {...props} />;
             }
             const language =
@@ -146,7 +150,7 @@ export function EssayMarkdown({
             return (
               <Fence
                 code={String(props.children.props.children).replace(/\n$/, '')}
-                language={language}
+                language={language as FenceLanguage}
                 style={{ backgroundColor: '#faf8f5' }}
               ></Fence>
             );
@@ -156,7 +160,7 @@ export function EssayMarkdown({
             const resolvedClassName = className
               ? className
               : 'essay-image-breakout';
-            if (src?.includes('?lightbox')) {
+            if (typeof src === 'string' && src.includes('?lightbox')) {
               const cleanSrc = src.replace('?lightbox', '');
               return (
                 <Lightbox

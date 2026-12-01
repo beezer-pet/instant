@@ -51,7 +51,7 @@ const categories: CategoryConfig[] = [
 
 function useCountUp(target: number, active: boolean, duration = 800) {
   const [value, setValue] = useState(0);
-  const rafRef = useRef<number>();
+  const rafRef = useRef<number>(undefined);
 
   useEffect(() => {
     if (!active) return;

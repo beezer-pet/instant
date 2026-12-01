@@ -11,7 +11,7 @@ export function useReadyRouter(): Omit<NextRouter, 'isReady'> {
   return router;
 }
 
-export function asClientOnlyPage<Props extends JSX.IntrinsicAttributes>(
+export function asClientOnlyPage<Props extends React.JSX.IntrinsicAttributes>(
   Component: React.ComponentType<Props>,
 ) {
   return function ClientOnlyPage(props: Props) {

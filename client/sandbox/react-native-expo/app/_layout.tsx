@@ -54,6 +54,22 @@ export default function TabsLayout() {
           ),
         }}
       />
+      <Tabs.Screen
+        name="play/ephemeral-demo"
+        options={{ tabBarItemStyle: { display: 'none' } }}
+      />
+      <Tabs.Screen
+        name="play/colors-schema"
+        options={{ tabBarItemStyle: { display: 'none' } }}
+      />
+      <Tabs.Screen
+        name="play/colors-expo-sqlite"
+        options={{ tabBarItemStyle: { display: 'none' } }}
+      />
+      <Tabs.Screen
+        name="play/auth-hooks"
+        options={{ tabBarItemStyle: { display: 'none' } }}
+      />
     </Tabs>
   );
 }

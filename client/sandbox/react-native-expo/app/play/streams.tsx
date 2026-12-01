@@ -1,4 +1,10 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import {
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  type ComponentRef,
+} from 'react';
 import {
   View,
   Text,
@@ -248,7 +254,7 @@ function Reader({
   const [messages, setMessages] = useState<StreamMessage[]>([]);
   const cancelRef = useRef(false);
   const readerRef = useRef<ReadableStreamDefaultReader<string> | null>(null);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
   const play = useCallback(async () => {
     setStatus('loading');

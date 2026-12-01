@@ -1181,7 +1181,7 @@ type BlobConstraintControlComponent<V> = (props: {
   disabled: boolean;
   disabledReason?: string;
   attr: SchemaAttr;
-}) => JSX.Element;
+}) => React.JSX.Element;
 
 const EditCheckedDataTypeControl: BlobConstraintControlComponent<
   CheckedDataType | 'any'
