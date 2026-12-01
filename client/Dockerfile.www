@@ -1,6 +1,11 @@
-ARG NODE_VERSION=22.23.5-slim
+ARG NODE_VERSION=26.13.1-slim
 
-FROM node:${NODE_VERSION} AS dependencies
+# Node 25 and later bring no corepack, which installs the pnpm that
+# package.json names.
+FROM node:${NODE_VERSION} AS base
+RUN npm install -g corepack@0.36.0
+
+FROM base AS dependencies
 
 WORKDIR /monorepo
 
@@ -13,7 +18,7 @@ RUN --mount=type=cache,target=/root/.npm \
     --mount=type=cache,target=/root/.local/share/pnpm/store \
     corepack enable pnpm && pnpm install --frozen-lockfile;
 
-FROM node:${NODE_VERSION} AS pruner
+FROM base AS pruner
 
 WORKDIR /monorepo
 
@@ -23,7 +28,7 @@ COPY . .
 RUN corepack enable pnpm;
 RUN pnpm turbo prune instant-www --docker
 
-FROM node:${NODE_VERSION} AS builder
+FROM base AS builder
 WORKDIR /monorepo
 ARG NEXT_PUBLIC_SELF_HOSTED=true
 ENV NEXT_PUBLIC_SELF_HOSTED=${NEXT_PUBLIC_SELF_HOSTED}
