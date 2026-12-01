@@ -62,7 +62,7 @@
     "@instantdb/core": "workspace:*",
     "@instantdb/version": "workspace:*",
     "@instantdb/webhooks": "workspace:*",
-    "cookie": "^1.1.1",
+    "cookie": "^2.0.2",
     "@instantdb/eventsource": "4.1.0-2",
     "uuid": "^14.0.3"
   }
