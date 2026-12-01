@@ -15,7 +15,8 @@
    [instant.system-catalog :as system-catalog]
    [instant.system-catalog-ops :refer [update-op query-op]]
    [instant.util.exception :as ex]
-   [instant.util.hsql :as uhsql])
+   [instant.util.hsql :as uhsql]
+   [instant.util.tracer :as tracer])
   (:import
    (java.util UUID)))
 
@@ -39,6 +40,33 @@
            :extra-fields
            extra-fields
            [{:message (format "Cannot set system field: %s" k-str)}]))))))
+
+(defn provider-fields
+  "The fields from an OAuth provider's answer that a new user starts with, as
+   a map of $users attribute to string. Leaves out a field whose attribute the
+   $users schema lacks or can't take any string for: a system attribute, a
+   link, a unique attribute and one of a checked type other than string."
+  [app-id fields]
+  (let [attrs (attr-model/get-by-app-id app-id)]
+    (into {}
+          (filter (fn [[k _v]]
+                    (let [attr (attr-model/seek-by-fwd-ident-name [etype k] attrs)
+                          reason (cond
+                                   (not attr) "unknown"
+                                   (= :system (:catalog attr)) "system"
+                                   (not= :blob (:value-type attr)) "link"
+                                   (:unique? attr) "unique"
+                                   (not (contains? #{nil :string}
+                                                   (:checked-data-type attr)))
+                                   "type")]
+                      (when reason
+                        (tracer/record-info!
+                         {:name "app-user/provider-field-left-out"
+                          :attributes {:app-id app-id
+                                       :field k
+                                       :reason reason}}))
+                      (not reason))))
+          fields)))
 
 (defn- build-user-data
   [{:keys [email id extra-fields]}]
@@ -104,7 +132,7 @@
           (when (and (contains? params :imageURL) imageURL)
             [[:add-triple id (resolve-id :imageURL) imageURL]])
           (map (fn [[k v]]
-                 [:add-triple id (resolve-id (keyword k)) v])
+                 [:add-triple id (resolve-id k) v])
                extra-fields)))
         (get-entity id))))))
 
