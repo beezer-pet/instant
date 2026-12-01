@@ -367,6 +367,20 @@
                                                :id (:app_users/id user)
                                                :image-url imageURL})))
 
+        (when-let [fields (not-empty
+                           (app-user-model/lacking-fields
+                            {:app-id app-id
+                             :id (:app_users/id user)
+                             :fields (app-user-model/provider-fields
+                                      app-id
+                                      user-fields)}))]
+          (tracer/with-span! {:name "app-user/set-fields!"
+                              :attributes {:id (:app_users/id user)
+                                           :fields (vec (keys fields))}}
+            (app-user-model/set-fields! {:app-id app-id
+                                         :id (:app_users/id user)
+                                         :fields fields})))
+
         (assoc
          (cond (and email (not= (:app_users/email user) email))
                (tracer/with-span! {:name "app-user/update-email"

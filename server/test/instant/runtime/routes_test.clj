@@ -1416,21 +1416,114 @@
                                                  :email "ada@example.com"})]
           (is (false? (:created body)))
           (is (= "Ada" (:givenName user)))
-          (is (= "Lovelace" (:familyName user)))))
+          (is (= "Lovelace" (:familyName user))))))))
 
-      (testing "an account that was there before its first OAuth sign-in gets none"
-        (app-user-model/create! {:app-id app-id
-                                 :email "grace@example.com"
-                                 :type "user"})
-        (let [body (oidc-sign-in app {:sub "grace"
-                                      :email "grace@example.com"
-                                      :email_verified true
-                                      :given_name "Grace"
-                                      :family_name "Hopper"})]
-          (is (false? (:created body)))
-          (is (= "grace@example.com" (-> body :user :email)))
-          (is (nil? (-> body :user :givenName)))
-          (is (nil? (-> body :user :familyName))))))))
+(deftest oauth-sign-in-writes-the-user-fields-an-account-lacks
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "family_name" "familyName"
+                                "preferred_username" "username"
+                                "azp" "clientId"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName]
+                             [:$users/username :unique?]
+                             [:$users/clientId]])
+      (let [sign-in (fn [email extra-fields claims]
+                      (app-user-model/create! {:app-id app-id
+                                               :email email
+                                               :type "user"
+                                               :extra-fields extra-fields})
+                      (let [body (oidc-sign-in app (merge {:sub email
+                                                           :email email
+                                                           :email_verified true}
+                                                          claims))]
+                        (is (false? (:created body)))
+                        (select-keys (:user body)
+                                     [:givenName :familyName :username :client_id])))]
+        (testing "an account with none of the fields gets them"
+          (is (= {:givenName "Ada" :familyName "Lovelace"}
+                 (sign-in "ada@example.com"
+                          {}
+                          {:given_name "Ada" :family_name "Lovelace"})))
+          (is (= {:givenName "Joan" :familyName "Clarke"}
+                 (sign-in "joan@example.com"
+                          {"givenName" nil}
+                          {:given_name "Joan" :family_name "Clarke"}))))
+
+        (testing "an account with one of the fields gets the other"
+          (is (= {:givenName "Gracie" :familyName "Hopper"}
+                 (sign-in "grace@example.com"
+                          {"givenName" "Gracie"}
+                          {:given_name "Grace" :family_name "Hopper"})))
+          (is (= {:givenName "Katherine" :familyName "Goble"}
+                 (sign-in "katherine@example.com"
+                          {"familyName" "Goble"}
+                          {:given_name "Katherine" :family_name "Johnson"}))))
+
+        (testing "an account with both keeps them"
+          (is (= {:givenName "Meg" :familyName "Hamilton"}
+                 (sign-in "margaret@example.com"
+                          {"givenName" "Meg" "familyName" "Hamilton"}
+                          {:given_name "Margaret" :family_name "Heafield"}))))
+
+        (testing "a field set to an empty string stays"
+          (is (= {:givenName "" :familyName "Hopper"}
+                 (sign-in "empty@example.com"
+                          {"givenName" ""}
+                          {:given_name "Grace" :family_name "Hopper"}))))
+
+        (testing "a field the provider does not send stays unset"
+          (is (= {:familyName "Liskov"}
+                 (sign-in "barbara@example.com"
+                          {}
+                          {:family_name "Liskov"}))))
+
+        (testing "an attribute an entity is read with another name for keeps its value"
+          (is (= {:client_id "mine"}
+                 (sign-in "radia@example.com"
+                          {"clientId" "mine"}
+                          {:azp "provider"}))))
+
+        (testing "a field the schema cannot take is left out"
+          (is (= {:givenName "Frances"}
+                 (sign-in "frances@example.com"
+                          {}
+                          {:given_name "Frances" :preferred_username "fran"}))))
+
+        (testing "the fields come at a later sign-in too"
+          (let [body (oidc-sign-in app {:sub "barbara@example.com"
+                                        :email "barbara@example.com"
+                                        :email_verified true
+                                        :given_name "Barbara"
+                                        :family_name "Huberman"})]
+            (is (= {:givenName "Barbara" :familyName "Liskov"}
+                   (select-keys (:user body) [:givenName :familyName])))))))))
+
+(deftest oauth-sign-in-of-a-guest-with-an-account-fills-the-account
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "family_name" "familyName"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName]])
+      (let [user (app-user-model/create! {:app-id app-id
+                                          :email "robert@example.com"
+                                          :type "user"
+                                          :extra-fields {"familyName" "Drop"}})
+            guest (sign-in-guest-admin app {:extra-fields {"givenName" "Bob"}})
+            body (oidc-sign-in app
+                               {:sub "robert"
+                                :email "robert@example.com"
+                                :email_verified true
+                                :given_name "Robert"
+                                :family_name "Tables"}
+                               {:refresh_token (:refresh_token guest)})]
+        (is (false? (:created body)))
+        (is (= {:id (str (:id user))
+                :givenName "Robert"
+                :familyName "Drop"}
+               (select-keys (:user body) [:id :givenName :familyName])))))))
 
 (deftest oauth-sign-up-leaves-out-a-user-field-the-schema-cannot-take
   (with-oidc-app {"userFields" {"given_name" "givenName"

@@ -42,8 +42,8 @@
            [{:message (format "Cannot set system field: %s" k-str)}]))))))
 
 (defn provider-fields
-  "The fields from an OAuth provider's answer that a new user starts with, as
-   a map of $users attribute to string. Leaves out a field whose attribute the
+  "The fields from an OAuth provider's answer that a user may take, as a map
+   of $users attribute to string. Leaves out a field whose attribute the
    $users schema lacks or can't take any string for: a system attribute, a
    link, a unique attribute and one of a checked type other than string."
   [app-id fields]
@@ -326,6 +326,19 @@
                   (remove (fn [[k _v]] (held (resolve-id k))))
                   fields))
           {}))))))
+
+(defn set-fields!
+  "Writes `fields`, a map of $users attribute to value, to the user."
+  ([params] (set-fields! (aurora/conn-pool :write) params))
+  ([conn {:keys [app-id id fields]}]
+   (update-op
+    conn
+    {:app-id app-id
+     :etype etype}
+    (fn [{:keys [transact! resolve-id]}]
+      (transact! (map (fn [[k v]]
+                        [:add-triple id (resolve-id k) v])
+                      fields))))))
 
 (defn link-guest
   "Links the guest account to a pre-exisiting user.
