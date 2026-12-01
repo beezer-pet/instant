@@ -112,6 +112,40 @@
     ;; GitHub uses OAuth2, not OIDC, so it doesn't support ID tokens
     (ex/throw-validation-err! :id_token nil [{:message "GitHub OAuth does not support ID tokens."}])))
 
+(defn- authorization-scope
+  "The scope a generic client asks its provider for: the `scope` of the
+   client's meta, with `email` and `openid` added where it lacks them, since a
+   sign-in needs both."
+  [meta]
+  (let [scope (get meta "scope")]
+    (->> (concat (when (string? scope)
+                   (string/split scope #"\s+"))
+                 ["email" "openid"])
+         (remove string/blank?)
+         distinct
+         (string/join " "))))
+
+(def max-user-field-length 256)
+
+(defn- user-fields
+  "The claims of the provider's answer that the client's meta maps to a $users
+   attribute, as a map of attribute to value. `userFields` in the meta maps a
+   claim to an attribute, as {\"given_name\" \"givenName\"}. A claim is taken
+   when it is a string that is not blank and no longer than
+   `max-user-field-length`. `get-claim` returns the claim with the given name."
+  [meta get-claim]
+  (let [fields (get meta "userFields")]
+    (when (map? fields)
+      (not-empty
+       (into {}
+             (for [[claim attr] fields
+                   :let [value (get-claim claim)]
+                   :when (and (string? attr)
+                              (string? value)
+                              (not (string/blank? value))
+                              (<= (count value) max-user-field-length))]
+               [attr value]))))))
+
 (defrecord GenericOAuthClient [app-id
                                provider-id
                                client-id
@@ -125,7 +159,7 @@
                                userinfo-endpoint]
   OAuthClient
   (create-authorization-url [_ state redirect-url extra-params]
-    (let [base-params {:scope "email openid"
+    (let [base-params {:scope (authorization-scope meta)
                        :response_type "code"
                        :response_mode "form_post"
                        :state state
@@ -193,7 +227,11 @@
                   sub (:sub id-token)
                   imageURL (:picture id-token)]
               (if (and email sub)
-                {:type :success :email email :sub sub :imageURL imageURL}
+                {:type :success
+                 :email email
+                 :sub sub
+                 :imageURL imageURL
+                 :user-fields (user-fields meta #(get id-token (keyword %)))}
                 (tracer/with-span! {:name "oauth/missing-user-info"
                                     :attributes {:id_token id-token}}
                   {:type :error :message "Missing user info"}))))))))
@@ -291,7 +329,11 @@
                         email-verified)
                 email)
        :sub sub
-       :imageURL imageURL})))
+       :imageURL imageURL
+       :user-fields (user-fields
+                     meta
+                     (fn [^String claim]
+                       (.asString (.getClaim verified-jwt claim))))})))
 
 (defn fetch-discovery [endpoint]
   ;; Uses the webhook-sender client so discovery fetches are SSRF-guarded: the

@@ -283,7 +283,7 @@
                                  secure? (assoc :same-site :none)))))))
 
 (defn upsert-oauth-link! [{:keys [email sub imageURL app-id provider-id guest-user-id extra-fields
-                                  use-shared-credentials?]}]
+                                  user-fields use-shared-credentials?]}]
   (let [users (app-user-model/get-by-email-or-oauth-link-qualified
                {:email email
                 :app-id app-id
@@ -319,13 +319,28 @@
                        :email email
                        :id new-user-id
                        :extra-fields extra-fields})
+            provider-fields (app-user-model/provider-fields app-id user-fields)
+            ;; A guest that becomes a user keeps the values it has over the
+            ;; provider's fields.
+            provider-fields (if guest-user-id
+                              (app-user-model/lacking-fields
+                               {:app-id app-id
+                                :id guest-user-id
+                                :fields provider-fields})
+                              provider-fields)
             new-user (app-user-model/create!
                       {:id new-user-id
                        :app-id app-id
                        :email email
                        :imageURL imageURL
                        :type "user"
-                       :extra-fields extra-fields})]
+                       ;; The provider's fields are not the client's: they
+                       ;; pass no create rule, and win over an extra field
+                       ;; of the same name.
+                       :extra-fields (-> {}
+                                         (into (map (fn [[k v]] [(name k) v]))
+                                               extra-fields)
+                                         (into provider-fields))})]
         (assoc (app-user-oauth-link-model/create! {:id (random-uuid)
                                                    :app-id app-id
                                                    :provider-id provider-id
@@ -582,7 +597,10 @@
                :code-challenge-method (:code_challenge_method oauth-redirect)
                :code-challenge (:code_challenge oauth-redirect)
                :client-id (:client_id oauth-redirect)
-               :user-info {:email email :sub sub :imageURL (:imageURL user-info)}}))
+               :user-info {:email email
+                           :sub sub
+                           :imageURL (:imageURL user-info)
+                           :userFields (:user-fields user-info)}}))
 
           redirect-url (url/add-query-params
                         (:redirect_url oauth-redirect)
@@ -643,6 +661,7 @@
          :as social-login} (upsert-oauth-link! {:email (get user_info "email")
                                                 :sub (get user_info "sub")
                                                 :imageURL (get user_info "imageURL")
+                                                :user-fields (get user_info "userFields")
                                                 :app-id app-id
                                                 :provider-id (:provider_id client)
                                                 :guest-user-id (:id guest-user)
@@ -679,15 +698,15 @@
         _ (when-let [origin (get-in req [:headers "origin"])]
             (assert-authorized-request-origin! client origin))
 
-        {:keys [email sub imageURL]} (oauth/get-user-info-from-id-token
-                                      oauth-client
-                                      nonce
-                                      id-token
-                                      (when-not (:client-secret oauth-client)
-                                        {:allow-unverified-email? (-> oauth-client
-                                                                      :meta
-                                                                      (get "allowUnverifiedEmail"))
-                                         :ignore-audience? true}))
+        {:keys [email sub imageURL user-fields]} (oauth/get-user-info-from-id-token
+                                                  oauth-client
+                                                  nonce
+                                                  id-token
+                                                  (when-not (:client-secret oauth-client)
+                                                    {:allow-unverified-email? (-> oauth-client
+                                                                                  :meta
+                                                                                  (get "allowUnverifiedEmail"))
+                                                     :ignore-audience? true}))
         email (email/coerce email)
 
         current-refresh-token (when current-refresh-token-id
@@ -705,6 +724,7 @@
         social-login (upsert-oauth-link! {:email email
                                           :sub sub
                                           :imageURL imageURL
+                                          :user-fields user-fields
                                           :app-id (:app_id client)
                                           :provider-id (:provider_id client)
                                           :guest-user-id (:id guest-user)

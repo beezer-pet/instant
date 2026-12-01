@@ -39,12 +39,15 @@
    [instant.util.exception :as ex]
    [instant.util.json :refer [->json <-json]]
    [instant.util.test :as test-util]
-   [instant.util.tracer :as tracer])
+   [instant.util.tracer :as tracer]
+   [instant.webhook-sender :as webhook-sender])
   (:import
    (clojure.lang ExceptionInfo)
    (com.auth0.jwt JWT)
    (com.auth0.jwt.algorithms Algorithm)
-   (java.io ByteArrayInputStream)))
+   (java.io ByteArrayInputStream)
+   (java.net URLDecoder)
+   (java.util Base64)))
 
 (defn request [opts]
   (with-redefs [tracer/*silence-exceptions?* (atom true)]
@@ -1290,3 +1293,355 @@
                                          :cookie (str "__session=instantdb_" (random-uuid))}))]
         (is (= 400 (:status resp)))
         (is (nil? (get-in resp [:headers "Location"])))))))
+
+;; -----
+;; Scope and user fields of an OIDC client's meta
+
+(def ^:private oidc-discovery
+  {:issuer "https://idp.example.com"
+   :authorization_endpoint "https://idp.example.com/authorize"
+   :token_endpoint "https://idp.example.com/token"
+   :jwks_uri "https://idp.example.com/jwks"})
+
+(defn- with-oidc-app
+  "Calls f with an empty app that has an OIDC client named idp with the meta
+   and that may redirect to example.com. The provider's discovery document is
+   stubbed."
+  [meta f]
+  (with-redefs [oauth/fetch-discovery (constantly {:data oidc-discovery})
+                oauth/get-discovery (constantly oidc-discovery)]
+    (with-empty-app
+      (fn [app]
+        (app-authorized-redirect-origin-model/add!
+         {:app-id (:id app)
+          :service "generic"
+          :params ["example.com"]})
+        (let [provider (provider-model/create! {:app-id (:id app)
+                                                :provider-name "idp"})]
+          (app-oauth-client-model/create!
+           {:app-id (:id app)
+            :provider-id (:id provider)
+            :client-name "idp"
+            :client-id "client-id"
+            :client-secret "client-secret"
+            :discovery-endpoint "https://idp.example.com/.well-known/openid-configuration"
+            :meta meta})
+          (f app))))))
+
+(defn- start-oidc [app]
+  ((core/handler)
+   {:request-method :get
+    :uri "/runtime/oauth/start"
+    :query-string (str "app_id=" (:id app)
+                       "&client_name=idp"
+                       "&redirect_uri=https%3A%2F%2Fexample.com%2Fcb")
+    :headers {}}))
+
+(defn- oidc-sign-in
+  "Signs in through the code flow of the idp client, whose provider answers
+   the code with an id token of the claims. Returns the body of the answer to
+   the token request, which is sent with token-body."
+  ([app claims] (oidc-sign-in app claims nil))
+  ([app claims token-body]
+   (let [start (start-oidc app)
+         state (second (re-find #"[?&]state=([^&]+)" (get-in start [:headers "Location"])))
+         cookie (first (string/split (first (get-in start [:headers "Set-Cookie"])) #";"))
+         id-token (str "header."
+                       (.encodeToString (Base64/getUrlEncoder)
+                                        (.getBytes ^String (->json claims) "UTF-8"))
+                       ".signature")
+         callback (with-redefs [webhook-sender/safe-post-form
+                                (constantly {:success? true
+                                             :body (->json {:id_token id-token})})]
+                    (oauth-callback-with {:query (str "code=code&state=" state)
+                                          :cookie cookie
+                                          :post? true}))
+         code (second (re-find #"[?&]code=([^&]+)" (get-in callback [:headers "Location"])))]
+     (:body (request {:method :post
+                      :url "/runtime/oauth/token"
+                      :body (merge {:app_id (:id app) :code code}
+                                   token-body)})))))
+
+(deftest oauth-start-asks-for-the-scope-of-the-clients-meta
+  (let [scope (fn [meta]
+                (with-oidc-app meta
+                  (fn [app]
+                    (-> (re-find #"[?&]scope=([^&]+)"
+                                 (get-in (start-oidc app) [:headers "Location"]))
+                        second
+                        (URLDecoder/decode "UTF-8")))))]
+    (testing "no meta"
+      (is (= "email openid" (scope nil))))
+    (testing "a meta without a scope"
+      (is (= "email openid" (scope {"teamId" "team"}))))
+    (testing "the meta's scope"
+      (is (= "openid email profile" (scope {"scope" "openid email profile"}))))
+    (testing "a scope without email and openid gets both"
+      (is (= "profile email openid" (scope {"scope" " profile "})))
+      (is (= "openid profile email" (scope {"scope" "openid  profile"}))))
+    (testing "a scope that is no string"
+      (is (= "email openid" (scope {"scope" ["profile"]}))))))
+
+(deftest oauth-sign-up-takes-the-user-fields-from-the-provider
+  (with-oidc-app {"scope" "openid email profile"
+                  "userFields" {"given_name" "givenName"
+                                "family_name" "familyName"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName :string]])
+
+      (testing "a new account gets the fields, with no $users create rule"
+        (let [body (oidc-sign-in app {:sub "ada"
+                                      :email "ada@example.com"
+                                      :email_verified true
+                                      :given_name "Ada"
+                                      :family_name "Lovelace"
+                                      :picture "https://example.com/ada.png"})]
+          (is (true? (:created body)))
+          (is (= {:email "ada@example.com"
+                  :givenName "Ada"
+                  :familyName "Lovelace"
+                  :imageURL "https://example.com/ada.png"}
+                 (select-keys (:user body)
+                              [:email :givenName :familyName :imageURL])))))
+
+      (testing "an account that signs in again keeps its fields"
+        (let [body (oidc-sign-in app {:sub "ada"
+                                      :email "ada@example.com"
+                                      :email_verified true
+                                      :given_name "Augusta"
+                                      :family_name "King"})
+              user (app-user-model/get-by-email {:app-id app-id
+                                                 :email "ada@example.com"})]
+          (is (false? (:created body)))
+          (is (= "Ada" (:givenName user)))
+          (is (= "Lovelace" (:familyName user)))))
+
+      (testing "an account that was there before its first OAuth sign-in gets none"
+        (app-user-model/create! {:app-id app-id
+                                 :email "grace@example.com"
+                                 :type "user"})
+        (let [body (oidc-sign-in app {:sub "grace"
+                                      :email "grace@example.com"
+                                      :email_verified true
+                                      :given_name "Grace"
+                                      :family_name "Hopper"})]
+          (is (false? (:created body)))
+          (is (= "grace@example.com" (-> body :user :email)))
+          (is (nil? (-> body :user :givenName)))
+          (is (nil? (-> body :user :familyName))))))))
+
+(deftest oauth-sign-up-leaves-out-a-user-field-the-schema-cannot-take
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "nickname" "nickname"
+                                "sub" "id"
+                                "alias" "email"
+                                "role" "type"
+                                "avatar" "imageURL"
+                                "preferred_username" "username"
+                                "age" "age"
+                                "team" "team"
+                                "department" "x/type"
+                                "squad" "x/email"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/username :unique?]
+                             [:$users/age :number]
+                             [[:$users/team :teams/members]]
+                             [(keyword "$users" "x/type")]])
+      (let [left-out (atom {})
+            record-info! tracer/record-info!
+            body (with-redefs [tracer/record-info!
+                               (fn [{:keys [name attributes] :as opts}]
+                                 (when (= "app-user/provider-field-left-out" name)
+                                   (swap! left-out assoc (:field attributes) (:reason attributes)))
+                                 (record-info! opts))]
+                   (oidc-sign-in app {:sub "ada"
+                                      :email "ada@example.com"
+                                      :email_verified true
+                                      :given_name "Ada"
+                                      :nickname "countess"
+                                      :alias "other@example.com"
+                                      :role "admin"
+                                      :avatar "https://example.com/other.png"
+                                      :preferred_username "ada"
+                                      :age "36"
+                                      :team (str (random-uuid))
+                                      :department "guest"
+                                      :squad "squad@example.com"}))
+            user (app-user-model/get-by-email {:app-id app-id
+                                               :email "ada@example.com"})]
+        (is (true? (:created body)))
+        (is (= (str (:id user)) (-> body :user :id)))
+        (is (= "ada@example.com" (-> body :user :email)))
+        (is (= "Ada" (:givenName user)))
+        (is (= "user" (:type user)))
+        (is (nil? (:imageURL user)))
+        (is (nil? (:nickname user)))
+        (is (nil? (:username user)))
+        (is (nil? (:age user)))
+        (is (nil? (:team user)))
+        (testing "an attribute with a slash in its name is that attribute"
+          (is (= "guest" (get user (keyword "x/type")))))
+        (is (= {"nickname" "unknown"
+                "id" "system"
+                "email" "system"
+                "type" "system"
+                "imageURL" "system"
+                "username" "unique"
+                "age" "type"
+                "team" "link"
+                "x/email" "unknown"}
+               @left-out))))))
+
+(deftest oauth-sign-up-leaves-out-a-claim-that-is-no-plain-string
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "family_name" "familyName"
+                                "name" "fullName"
+                                "locale" "locale"
+                                "zoneinfo" "zone"
+                                "nickname" "nickname"
+                                "hd" 5}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName]
+                             [:$users/fullName]
+                             [:$users/locale]
+                             [:$users/zone]
+                             [:$users/nickname]])
+      (let [longest (apply str (repeat oauth/max-user-field-length "a"))
+            body (oidc-sign-in app {:sub "ada"
+                                    :email "ada@example.com"
+                                    :email_verified true
+                                    :given_name "  "
+                                    :family_name {:value "Lovelace"}
+                                    :name (str longest "a")
+                                    :nickname longest
+                                    :locale "en-GB"
+                                    :hd "example.com"})]
+        (is (true? (:created body)))
+        (is (= {:locale "en-GB" :nickname longest}
+               (select-keys (:user body)
+                            [:givenName :familyName :fullName :locale :zone :nickname])))))))
+
+(deftest oauth-sign-up-with-user-fields-that-are-no-map
+  (with-oidc-app {"userFields" "given_name"}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id [[:$users/givenName]])
+      (let [body (oidc-sign-in app {:sub "ada"
+                                    :email "ada@example.com"
+                                    :email_verified true
+                                    :given_name "Ada"})]
+        (is (true? (:created body)))
+        (is (nil? (-> body :user :givenName)))))))
+
+(deftest oauth-sign-up-of-a-guest-keeps-the-values-the-guest-has
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "family_name" "familyName"
+                                "azp" "clientId"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName]
+                             [:$users/clientId]])
+      (let [guest (sign-in-guest-admin app {:extra-fields {"givenName" "Bob"
+                                                           "clientId" "mine"}})
+            body (oidc-sign-in app
+                               {:sub "robert"
+                                :email "robert@example.com"
+                                :email_verified true
+                                :given_name "Robert"
+                                :family_name "Tables"
+                                :azp "provider"}
+                               {:refresh_token (:refresh_token guest)})]
+        (is (true? (:created body)))
+        (is (= {:id (:id guest)
+                :type "user"
+                :givenName "Bob"
+                :familyName "Tables"
+                :client_id "mine"}
+               (select-keys (:user body)
+                            [:id :type :givenName :familyName :client_id])))))))
+
+(deftest oauth-sign-up-with-user-fields-beside-the-clients-extra-fields
+  (with-oidc-app {"userFields" {"given_name" "givenName"}}
+    (fn [{app-id :id :as app}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/username]])
+
+      (testing "extra fields need a $users create rule as without user fields"
+        (is (thrown-with-msg?
+             ExceptionInfo #"status 400"
+             (oidc-sign-in app
+                           {:sub "ada"
+                            :email "ada@example.com"
+                            :email_verified true
+                            :given_name "Ada"}
+                           {:extra_fields {:username "ada"}})))
+        (is (nil? (app-user-model/get-by-email {:app-id app-id
+                                                :email "ada@example.com"}))))
+
+      (testing "the rule sees the client's fields, and the provider's value is written"
+        (rule-model/put! {:app-id app-id
+                          :code {"$users" {"allow" {"create" "data.givenName == 'Client'"}}}})
+        (let [body (oidc-sign-in app
+                                 {:sub "ada"
+                                  :email "ada@example.com"
+                                  :email_verified true
+                                  :given_name "Ada"}
+                                 {:extra_fields {:username "ada"
+                                                 :givenName "Client"}})]
+          (is (true? (:created body)))
+          (is (= "ada" (-> body :user :username)))
+          (is (= "Ada" (-> body :user :givenName)))))
+
+      (testing "a rule that refuses the sign-up refuses it with user fields too"
+        (rule-model/put! {:app-id app-id
+                          :code {"$users" {"allow" {"create" "false"}}}})
+        (is (thrown-with-msg?
+             ExceptionInfo #"status 400"
+             (oidc-sign-in app {:sub "grace"
+                                :email "grace@example.com"
+                                :email_verified true
+                                :given_name "Grace"})))))))
+
+(deftest oauth-id-token-sign-up-takes-the-user-fields-from-the-token
+  (with-oidc-app {"userFields" {"given_name" "givenName"
+                                "family_name" "familyName"
+                                "locale" "locale"}}
+    (fn [{app-id :id}]
+      (test-util/make-attrs app-id
+                            [[:$users/givenName]
+                             [:$users/familyName]
+                             [:$users/locale]])
+      (let [sign-in (fn [given-name]
+                      (let [id-token (-> (JWT/create)
+                                         (.withIssuer "https://idp.example.com")
+                                         (.withAudience (into-array String ["client-id"]))
+                                         (.withSubject "ada")
+                                         (.withClaim "email" "ada@example.com")
+                                         (.withClaim "email_verified" true)
+                                         (.withClaim "given_name" ^String given-name)
+                                         (.withClaim "family_name" "  ")
+                                         (.withClaim "locale" (Integer/valueOf 5))
+                                         (.sign (Algorithm/HMAC256 "secret")))]
+                        (with-redefs [jwt/verify-jwt (fn [{:keys [jwt]}] (JWT/decode jwt))]
+                          (:body (request {:method :post
+                                           :url "/runtime/oauth/id_token"
+                                           :body {:app_id app-id
+                                                  :client_name "idp"
+                                                  :id_token id-token}})))))]
+        (testing "a new account gets the fields that are plain strings"
+          (let [body (sign-in "Ada")]
+            (is (true? (:created body)))
+            (is (= {:givenName "Ada"}
+                   (select-keys (:user body) [:givenName :familyName :locale])))))
+
+        (testing "an account that signs in again keeps its fields"
+          (let [body (sign-in "Augusta")]
+            (is (false? (:created body)))
+            (is (= "Ada" (-> body :user :givenName)))))))))
