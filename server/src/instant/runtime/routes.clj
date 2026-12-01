@@ -683,7 +683,7 @@
                                       oauth-client
                                       nonce
                                       id-token
-                                      (when-not (:client_secret oauth-client)
+                                      (when-not (:client-secret oauth-client)
                                         {:allow-unverified-email? (-> oauth-client
                                                                       :meta
                                                                       (get "allowUnverifiedEmail"))

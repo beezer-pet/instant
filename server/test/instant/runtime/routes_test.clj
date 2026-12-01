@@ -3,6 +3,8 @@
    [clojure.string :as string]
    [clojure.test :refer [deftest is testing]]
    [clojure.walk :as walk]
+   [instant.auth.jwt :as jwt]
+   [instant.auth.oauth :as oauth]
    [instant.config :as config]
    [instant.core :as core]
    [instant.db.datalog :as d]
@@ -40,6 +42,8 @@
    [instant.util.tracer :as tracer])
   (:import
    (clojure.lang ExceptionInfo)
+   (com.auth0.jwt JWT)
+   (com.auth0.jwt.algorithms Algorithm)
    (java.io ByteArrayInputStream)))
 
 (defn request [opts]
@@ -1015,6 +1019,89 @@
                                                   :provider-id (:id provider)
                                                   :use-shared-credentials? true})]
               (is (uuid? (:user_id link))))))))))
+
+(deftest oauth-id-token-audience
+  (let [discovery {:issuer "https://idp.example.com"
+                   :jwks_uri "https://idp.example.com/jwks"}]
+    ;; The token's signature is not checked: the provider's keys are not there.
+    (with-redefs [oauth/fetch-discovery (constantly {:data discovery})
+                  oauth/get-discovery (constantly discovery)
+                  jwt/verify-jwt (fn [{:keys [jwt]}] (JWT/decode jwt))]
+      (with-empty-app
+        (fn [{app-id :id}]
+          (let [provider (provider-model/create! {:app-id app-id
+                                                  :provider-name "idp"})
+                add-client (fn [client-name client-secret meta]
+                             (app-oauth-client-model/create!
+                              {:app-id app-id
+                               :provider-id (:id provider)
+                               :client-name client-name
+                               :client-id "client-id"
+                               :client-secret client-secret
+                               :discovery-endpoint "https://idp.example.com/.well-known/openid-configuration"
+                               :meta meta}))
+                sign-in (fn [client-name {:keys [audience email email-verified?]}]
+                          (-> (request {:method :post
+                                        :url "/runtime/oauth/id_token"
+                                        :body {:app_id app-id
+                                               :client_name client-name
+                                               :id_token (-> (JWT/create)
+                                                             (.withIssuer "https://idp.example.com")
+                                                             (.withAudience (into-array String [audience]))
+                                                             (.withSubject ^String email)
+                                                             (.withClaim "email" ^String email)
+                                                             (.withClaim "email_verified" ^Boolean email-verified?)
+                                                             (.sign (Algorithm/HMAC256 "secret")))}})
+                              :body
+                              :user))
+                refusal (fn [client-name token]
+                          (try
+                            (sign-in client-name token)
+                            nil
+                            (catch ExceptionInfo e
+                              (-> e ex-data :body :hint :errors first :message))))]
+            (add-client "with-secret" "client-secret" {"allowUnverifiedEmail" true})
+            (add-client "without-secret" nil nil)
+            (add-client "without-secret-unverified" nil {"allowUnverifiedEmail" true})
+
+            (testing "a client with a secret"
+              (testing "refuses a token for another client"
+                (is (= "The id_token was generated for the wrong OAuth client."
+                       (refusal "with-secret" {:audience "another-client-id"
+                                               :email "other@example.com"
+                                               :email-verified? true})))
+                (is (nil? (app-user-model/get-by-email {:app-id app-id
+                                                        :email "other@example.com"}))))
+              (testing "takes a token for its own client id"
+                (is (= "own@example.com"
+                       (:email (sign-in "with-secret" {:audience "client-id"
+                                                       :email "own@example.com"
+                                                       :email-verified? true})))))
+              (testing "takes no email that is not verified, whatever its meta"
+                (let [user (sign-in "with-secret" {:audience "client-id"
+                                                   :email "unverified@example.com"
+                                                   :email-verified? false})]
+                  (is (uuid? (parse-uuid (:id user))))
+                  (is (nil? (:email user))))))
+
+            (testing "a client without a secret"
+              (testing "takes a token for any audience"
+                (is (= "any@example.com"
+                       (:email (sign-in "without-secret" {:audience "another-client-id"
+                                                          :email "any@example.com"
+                                                          :email-verified? true})))))
+              (testing "takes no email that is not verified"
+                (let [user (sign-in "without-secret" {:audience "another-client-id"
+                                                      :email "refused@example.com"
+                                                      :email-verified? false})]
+                  (is (uuid? (parse-uuid (:id user))))
+                  (is (nil? (:email user)))))
+              (testing "takes an email that is not verified when its meta allows it"
+                (is (= "allowed@example.com"
+                       (:email (sign-in "without-secret-unverified"
+                                        {:audience "another-client-id"
+                                         :email "allowed@example.com"
+                                         :email-verified? false}))))))))))))
 
 (deftest assert-authorized-redirect-uri!
   (with-empty-app
