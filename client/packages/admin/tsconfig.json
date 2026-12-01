@@ -4,6 +4,7 @@
   "exclude": ["node_modules", "dist", "src/__types__"],
   "compilerOptions": {
     "outDir": "dist/tsc",
+    "types": ["node"],
     "rewriteRelativeImportExtensions": true,
     "rootDir": "src",
     "strictNullChecks": true

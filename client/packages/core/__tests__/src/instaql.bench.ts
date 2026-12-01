@@ -1,4 +1,4 @@
-import { bench } from 'vitest';
+import { test } from 'vitest';
 
 import zenecaAttrs from './data/zeneca/attrs.json';
 import zenecaTriples from './data/zeneca/triples.json';
@@ -20,15 +20,17 @@ const store = createStore(
 
 const ctx = { store, attrsStore: zenecaAttrsStore };
 
-bench('big query', () => {
-  query(ctx, {
-    users: {
-      bookshelves: {
-        books: {},
-        users: {
-          bookshelves: {},
+test('big query', async ({ bench }) => {
+  await bench('big query', () => {
+    query(ctx, {
+      users: {
+        bookshelves: {
+          books: {},
+          users: {
+            bookshelves: {},
+          },
         },
       },
-    },
-  });
+    });
+  }).run();
 });

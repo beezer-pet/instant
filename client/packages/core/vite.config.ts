@@ -4,6 +4,7 @@ import { resolve } from 'path';
 export default defineConfig({
   clearScreen: false,
   build: {
+    target: ['chrome107', 'edge107', 'firefox104', 'safari16'],
     outDir: 'dist/standalone',
     lib: {
       formats: ['umd', 'es'],
@@ -11,6 +12,11 @@ export default defineConfig({
       entry: resolve(__dirname, 'src', 'index.ts'),
       name: 'instant',
       fileName: 'index',
+    },
+    rolldownOptions: {
+      output: {
+        intro: '"use strict";',
+      },
     },
   },
   define: {
