@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Instant's local Monorepo",
-  "packageManager": "pnpm@10.2.0",
+  "packageManager": "pnpm@12.21.0+sha512.66fd8278ee28935ce951792d34367ff3af5c432a2756445823029533835b8da529bbe0be5130afd56ed0713fb8789e47bad82d93bd5ae2fe54b15562d6276ef0",
   "workspaces": {
     "packages": [
       "sandbox/*",
@@ -29,7 +29,7 @@
     "prettier": "3.6.2",
     "prettier-plugin-tailwindcss": "^0.7.1",
     "tsx": "^4.19.3",
-    "turbo": "^2.5.4",
+    "turbo": "^2.11.11",
     "typescript": "^5.9.3"
   }
 }

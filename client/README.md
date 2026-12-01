@@ -27,6 +27,7 @@ To kick everything off:
 
 ```bash
 cd client
+npm install -g corepack@0.36.0 # pnpm needs 0.34.6 or later; Node 25 and later bring none
 corepack enable # enables pnpm
 pnpm i
 pnpm run build-packages
