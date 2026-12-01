@@ -46,7 +46,6 @@
     "@types/react": "^18.3.1",
     "@types/react-copy-to-clipboard": "^5.0.4",
     "@types/react-dom": "^18.3.1",
-    "@types/uuid": "^10.0.0",
     "@types/websocket": "^1.0.5",
     "@vitejs/plugin-react": "^5.1.1",
     "@vitejs/plugin-react-swc": "^4.2.2",
@@ -104,6 +103,6 @@
     "sonner": "^2.0.7",
     "swr": "^2.2.4",
     "tailwind-merge": "^2.2.1",
-    "uuid": "^11.1.0"
+    "uuid": "^14.0.3"
   }
 }
