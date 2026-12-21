@@ -217,7 +217,15 @@
                   (map :join-rows
                        (map drop-join-rows-created-at
                             (d/send-query-batch ctx (aurora/conn-pool :read) [[app-id named-ps-1]
-                                                                              [app-id named-ps-2]])))))))))))
+                                                                              [app-id named-ps-2]])))))))
+        (testing "a result carries the bytes read for it"
+          (let [byte-len (comp :sql-byte-len meta)
+                single (d/send-query-single ctx (aurora/conn-pool :read) app-id named-ps-1)
+                [batch-1 batch-2] (d/send-query-batch ctx (aurora/conn-pool :read) [[app-id named-ps-1]
+                                                                                    [app-id named-ps-2]])]
+            (is (pos-int? (byte-len single)))
+            (is (pos-int? (byte-len batch-1)))
+            (is (= (byte-len batch-1) (byte-len batch-2)))))))))
 
 (def ^:dynamic *count-atom* nil)
 

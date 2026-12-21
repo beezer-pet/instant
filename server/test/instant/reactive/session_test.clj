@@ -13,7 +13,7 @@
    [instant.db.model.attr :as attr-model]
    [instant.db.permissioned-transaction :as permissioned-tx]
    [instant.db.transaction :as tx]
-   [instant.fixtures :refer [with-empty-app with-movies-app with-zeneca-app]]
+   [instant.fixtures :refer [ignore-warn-io with-empty-app with-movies-app with-zeneca-app]]
    [instant.flags :as flags]
    [instant.grouped-queue :as grouped-queue]
    instant.isn
@@ -2019,6 +2019,32 @@
           (is (not (refreshed? (set-value r "eid-joe-averbukh" :users/email "joe@example.com")))))
         (testing "a rule field of a hidden row, so the row can appear"
           (is (refreshed? (set-value r "eid-joe-averbukh" :users/handle "joe2"))))))))
+
+(deftest an-entity-deleted-before-its-rule-check-is-cached-with-its-size
+  (with-permissioned-session
+    {:users {:allow {:view "data.handle != 'joe'"}}}
+    (fn [store {:keys [socket app-id]} r]
+      (let [alex (resolvers/->uuid r "eid-alex")
+            sizes (atom {})
+            query d/query]
+        (with-redefs [d/query (fn [ctx q]
+                                (let [res (query ctx q)]
+                                  (swap! sizes assoc q (:sql-byte-len (meta res)))
+                                  res))]
+          (ignore-warn-io
+            (run-beside #'iq/preload-entity-maps :before
+                        #(blocking-send-msg :add-query-ok socket
+                                            {:op :add-query :q {:users {:$ {:fields ["fullName"]}}}})
+                        #(tx/transact! (aurora/conn-pool :write)
+                                       (attr-model/get-by-app-id app-id)
+                                       app-id
+                                       [[:delete-entity alex "users"]]))))
+        (is (some (fn [q] (and (vector? q) (= alex (second (first q)))))
+                  (keys @sizes))
+            "The rule check looks the entity up by itself")
+        (is (every? pos-int? (vals @sizes)))
+        (is (= (set (keys @sizes))
+               (set (keys (get-datalog-cache-for-app store app-id)))))))))
 
 (deftest view-rule-fields-without-query-fields
   (with-permissioned-session

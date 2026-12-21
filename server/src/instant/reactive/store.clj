@@ -209,16 +209,12 @@
         (when-not (ConcurrentLinkedQueue/.isEmpty tx-queue)
           (ExecutorService/.submit executor ^Runnable this))))))
 
-(def datalog-query-byte-len
-  (if (config/prod?)
-    (fn [v]
-      (or (:sql-byte-len (meta v))
-          ;; This should never be null, but just in case
-          (* 1024 1024)))
-    (fn [v]
-      (let [byte-len (:sql-byte-len (meta v))]
-        (assert byte-len ":sql-byte-len is missing from datalog result")
-        byte-len))))
+(defn datalog-query-byte-len [v]
+  (or (:sql-byte-len (meta v))
+      (do
+        (assert (or (config/prod?) (config/self-hosted-production?))
+                ":sql-byte-len is missing from datalog result")
+        (* 1024 1024))))
 
 (defn create-datalog-query-cache []
   ;; Maintenance must survive query cancellation.

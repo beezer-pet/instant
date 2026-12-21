@@ -2,6 +2,7 @@
   (:require
    [clojure.test :as test :refer [deftest is testing]]
    [datascript.core :as d]
+   [instant.config :as config]
    [instant.data.resolvers :as resolvers]
    [instant.db.model.attr :as attr-model]
    [instant.fixtures :refer [with-zeneca-app]]
@@ -33,6 +34,15 @@
         (rs/match-topic?
           '[:eav #{3} _ _]
           '[:eav #{1} #{2} #{3}]))))
+
+(deftest datalog-query-byte-len
+  (is (= 10 (rs/datalog-query-byte-len (with-meta {} {:sql-byte-len 10}))))
+  (testing "a result without its size"
+    (is (thrown? AssertionError (rs/datalog-query-byte-len {})))
+    (with-redefs [config/self-hosted-production? (constantly true)]
+      (is (= (* 1024 1024) (rs/datalog-query-byte-len {}))))
+    (binding [config/*env* :prod]
+      (is (= (* 1024 1024) (rs/datalog-query-byte-len {}))))))
 
 (deftest swap-datalog-cache!
   (let [store  (rs/init)

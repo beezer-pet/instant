@@ -3503,12 +3503,16 @@
   (tracer/with-span! {:name "datalog/send-query-single"}
     (let [{:keys [query pattern-metas]} (match-query :match-0- app-id named-patterns {})
           sql-query (hsql/format query)
-          sql-res (sql/select-string-keys ::send-query-single conn sql-query)]
+          sql-res (sql/select-string-keys ::send-query-single conn sql-query)
+          sql-bytes (:bytes-read (meta sql-res))]
       (cond-> (sql-result->result sql-res
                                   pattern-metas
                                   ;; No need to parse uuids because the db driver will
                                   ;; do that for us with the unbatched query
                                   false)
+        sql-bytes
+        (with-meta {:sql-byte-len sql-bytes})
+
         (flags/use-coarse-topics? app-id)
         (assoc :topics (pats->coarse-topics named-patterns))))))
 
@@ -3605,14 +3609,18 @@
                       args-col)
           hsql-query (batch-queries (map :query batch-data))
           sql-query (hsql/format hsql-query)
-          sql-res (-> (sql/select-arrays ::send-query-batch conn sql-query)
+          sql-rows (sql/select-arrays ::send-query-batch conn sql-query)
+          sql-res (-> sql-rows
                       second ;; remove header row
                       first ;; all results are in one json blob in first result
-                      )]
+                      )
+          ;; Each result gets an equal share of the batch's bytes
+          sql-bytes (some-> sql-rows meta :bytes-read (quot (count args-col)))]
       (map (fn [{:keys [query pattern-metas]}]
-             (sql-result->result (get sql-res (name (:from query)))
-                                 pattern-metas
-                                 true))
+             (cond-> (sql-result->result (get sql-res (name (:from query)))
+                                         pattern-metas
+                                         true)
+               sql-bytes (with-meta {:sql-byte-len sql-bytes})))
            batch-data))))
 
 (def ^:private permission-entity-fetch-app-ids
