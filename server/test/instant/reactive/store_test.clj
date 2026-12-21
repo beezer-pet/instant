@@ -213,8 +213,8 @@
                   :v (:instaql-query/version iq-ent)}))
         recorded-hash (fn [{:keys [instaql-query-eid]}]
                         (:instaql-query/hash (d/entity @(rs/app-conn store app-id) instaql-query-eid)))
-        bump! (fn [{:keys [session-id instaql-query instaql-query-eid]}]
-                (rs/bump-existing-instaql-version! store app-id session-id instaql-query instaql-query-eid))
+        bump! (fn [{:keys [session-id instaql-query instaql-query-eid v]}]
+                (rs/bump-existing-instaql-version! store app-id session-id instaql-query instaql-query-eid v))
         write! (fn [{:keys [session-id instaql-query instaql-query-eid] :as ctx}]
                  (rs/set-instaql-topic! store app-id session-id instaql-query instaql-query-eid {:program :removed})
                  (rs/record-datalog-query-start! store ctx dq #{})

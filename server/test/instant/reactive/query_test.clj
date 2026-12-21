@@ -150,7 +150,7 @@
               (is (= (dissoc initial :result-changed?)
                      (dissoc repeated :result-changed?))))))))))
 
-(deftest failed-refresh-still-removes-the-query
+(deftest failed-add-query-removes-the-query
   (let [{:keys [ctx query nodes]} (query-fixture)
         ctx (assoc ctx :skip-unchanged-result? true)
         store (rs/init)]
@@ -163,6 +163,27 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Permission check failed"
                            (rq/instaql-query-reactive! store ctx query :tree true)))
       (is (empty? (rs/session-instaql-queries store (:app-id ctx) (:session-id ctx)))))))
+
+(deftest failed-refresh-leaves-the-query
+  (let [{:keys [ctx query nodes]} (query-fixture)
+        ctx (assoc ctx :skip-unchanged-result? true)
+        store (rs/init)
+        lookup-ref [:instaql-query/session-id+query [(:session-id ctx) query]]
+        query-eid #(:db/id (ds/entity @(rs/app-conn store (:app-id ctx)) lookup-ref))]
+    (with-redefs [iq/permissioned-query (fn [_ctx _query] nodes)]
+      (rq/instaql-query-reactive! store ctx query :tree true))
+    (let [eid (query-eid)]
+      (with-redefs [iq/permissioned-query (fn [_ctx _query]
+                                            (throw (ex-info "Permission check failed" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Permission check failed"
+                              (rq/instaql-query-reactive! store
+                                                          (assoc ctx
+                                                                 :instaql-query-eid eid
+                                                                 :instaql-query-version 1)
+                                                          query
+                                                          :tree
+                                                          true))))
+      (is (= eid (query-eid))))))
 
 (deftest failed-version-bump-still-removes-the-query
   (let [{:keys [ctx query]} (query-fixture)

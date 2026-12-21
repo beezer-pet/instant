@@ -170,17 +170,19 @@
   payloads and metadata for an explicitly enabled app/query cohort.
 
   With :instaql-query-eid, runs the query for the session's instaql query with
-  that eid and returns nil if the store does not hold it when the run starts.
-  The store keeps nothing of a run whose instaql query is removed meanwhile."
-  [store {:keys [session-id app-id attrs skip-unchanged-result? instaql-query-eid] :as base-ctx} instaql-query return-type inference?]
+  that eid and returns nil if the store does not hold it at the
+  :instaql-query-version when the run starts.
+  The store keeps nothing of a run whose instaql query is removed meanwhile.
+  A run that fails removes its instaql query, unless it was given the eid."
+  [store {:keys [session-id app-id attrs skip-unchanged-result? instaql-query-eid instaql-query-version] :as base-ctx} instaql-query return-type inference?]
   (tracer/with-span! {:name "instaql-query-reactive!"
                       :attributes {:session-id session-id
                                    :app-id app-id
                                    :instaql-query instaql-query}}
-    (let [iq-eid (volatile! instaql-query-eid)]
+    (let [iq-eid (volatile! nil)]
       (try
         (when-some [iq-ent (if instaql-query-eid
-                             (rs/bump-existing-instaql-version! store app-id session-id instaql-query instaql-query-eid)
+                             (rs/bump-existing-instaql-version! store app-id session-id instaql-query instaql-query-eid instaql-query-version)
                              (rs/bump-instaql-version! store app-id session-id instaql-query return-type))]
           (vreset! iq-eid (:db/id iq-ent))
           (let [v (:instaql-query/version iq-ent)
@@ -194,6 +196,7 @@
                 ctx (-> base-ctx
                         (assoc :v v
                                :instaql-query-eid (:db/id iq-ent)
+                               :refresh? (some? instaql-query-eid)
                                :datalog-query-fn (partial datalog-query-reactive! store)
                                :instaql-query instaql-query)
                         ((fn [ctx]
@@ -220,9 +223,10 @@
              :result-changed? result-changed?
              :instaql-topic? (boolean iq-topic)}))
         (catch Throwable e
-          ;; Without an eid the version bump has not returned: the query is
-          ;; removed whatever its eid.
-          (rs/remove-query! store app-id session-id instaql-query @iq-eid)
+          (when-not instaql-query-eid
+            ;; Without an eid the version bump has not returned: the query is
+            ;; removed whatever its eid.
+            (rs/remove-query! store app-id session-id instaql-query @iq-eid))
           (throw e))))))
 
 (comment

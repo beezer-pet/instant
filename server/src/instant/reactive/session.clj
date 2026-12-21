@@ -8,6 +8,7 @@
    commands."
   (:require
    [clojure.main :refer [root-cause]]
+   [clojure.set :as set]
    [instant.config :as config]
    [instant.db.datalog :as d]
    [instant.db.model.attr :as attr-model]
@@ -56,6 +57,19 @@
 ;; Setup
 
 (def handle-receive-timeout-ms 5000)
+
+(defn- receive-timeout-ms [app-id]
+  (or (when app-id
+        (flags/handle-receive-timeout app-id))
+      handle-receive-timeout-ms))
+
+(def refresh-retry-delays-ms
+  "How long to wait before each refresh that follows a failed one."
+  [1000 5000 15000])
+
+(def refresh-retry-pause-ms
+  "How long to wait at least before each further one."
+  60000)
 
 (def threads-num-receive-workers (* 20 (delay/cpu-count)))
 (def vfutures-num-receive-workers (* 100 (delay/cpu-count)))
@@ -442,10 +456,11 @@
 (defn- recompute-instaql-query!
   [{:keys [store current-user app-id sess-id attrs table-info admin?]}
    {:keys [db/id instaql-query/query instaql-query/return-type
-           instaql-query/forms-hash]}]
+           instaql-query/forms-hash instaql-query/version]}]
   (let [ctx {:db {:conn-pool (aurora/conn-pool (db-read-level app-id))}
              :skip-unchanged-result? true
              :instaql-query-eid id
+             :instaql-query-version version
              :session-id sess-id
              :app-id app-id
              :attrs attrs
@@ -466,30 +481,111 @@
      :duration-ms (- end-ms start-ms)
      :instaql-topic? instaql-topic?}))
 
+(defn- cancel-run! [{:keys [run stmts]}]
+  (try
+    (sql/cancel-in-progress stmts (flags/statement-cancel-wait-ms))
+    (finally
+      (future-cancel run))))
+
+(defn- recompute-instaql-queries!
+  "Recomputes the stale queries beside each other until `deadline-ms`.
+   Returns for each its `:stale-query` with the `:result`, with the `:error` of
+   a run that failed, or with neither for a run that took too long, which is
+   canceled in the background."
+  [opts stale-queries deadline-ms]
+  (let [runs (mapv (fn [stale-query]
+                     (let [stmts (sql/make-statement-tracker)]
+                       {:stale-query stale-query
+                        :stmts stmts
+                        :run (binding [sql/*in-progress-stmts* stmts]
+                               (ua/vfuture
+                                 (try
+                                   {:result (recompute-instaql-query! opts stale-query)}
+                                   (catch Throwable t
+                                     {:error t}))))}))
+                   stale-queries)
+        outcomes (mapv (fn [{:keys [run]}]
+                         (deref run (max 0 (- deadline-ms (System/currentTimeMillis))) nil))
+                       runs)]
+    (doseq [[run outcome] (map vector runs outcomes)
+            :when (not outcome)]
+      (ua/vfut-bg (cancel-run! run)))
+    (mapv (fn [{:keys [stale-query]} outcome]
+            (assoc outcome :stale-query stale-query))
+          runs
+          outcomes)))
+
 (defn- held-results
   "The results of recomputing the stale queries, without those of the queries
-   that the session no longer holds."
-  [store app-id sess-id stale-queries results]
+   that the session no longer holds or that were given back meanwhile."
+  [store app-id sess-id recomputed]
   (let [db @(rs/app-conn store app-id)]
-    (keep (fn [[stale-query result]]
-            (when (rs/instaql-query-held? db
-                                          sess-id
-                                          (:instaql-query/query stale-query)
-                                          (:db/id stale-query))
+    (keep (fn [{:keys [stale-query result]}]
+            (when (and result
+                       (rs/instaql-query-held? db
+                                               sess-id
+                                               (:instaql-query/query stale-query)
+                                               (:db/id stale-query)
+                                               ;; The run raised the version by one,
+                                               ;; giving the query back raises it again
+                                               (inc (:instaql-query/version stale-query))))
               result))
-          (map vector stale-queries results))))
+          recomputed)))
+
+(defn- schedule-retry!
+  "Refreshes the session after `delay-ms`, the queries that were given back too,
+   unless another retry than `retry-id` is waiting by then."
+  [store {:session/keys [id socket refresh-retry]} retry-id delay-ms]
+  ;; A child of the refresh would be canceled with it
+  (binding [ua/*child-vfutures* nil]
+    (ua/vfut-bg
+      (Thread/sleep (long delay-ms))
+      (let [[{:keys [waiting]}] (swap-vals! refresh-retry
+                                            (fn [retry]
+                                              (cond-> retry
+                                                (= retry-id (:waiting retry))
+                                                (assoc :waiting nil :due? true))))]
+        (when (and (= retry-id waiting) (rs/session store id))
+          (receive-queue/put! (:receive-q socket) {:op :refresh
+                                                   :session-id id}))))))
+
+(defn- take-queries!
+  "Returns those of the stale queries that this refresh runs: without the ones
+   given back, unless a retry is due. Once `refresh-retry-delays-ms` are used up,
+   a refresh that leaves some out has them retried after the pause."
+  [store {:session/keys [refresh-retry] :as session} stale-queries]
+  (let [retry-id (random-uuid)
+        eids (into #{} (map :db/id) stale-queries)
+        [{:keys [due?]} {:keys [given-back waiting failed-at]}]
+        (swap-vals! refresh-retry
+                    (fn [{:keys [tries due? waiting given-back] :as retry}]
+                      (let [given-back (set/intersection given-back eids)]
+                        (cond-> (assoc retry :given-back given-back :due? false)
+                          (and (seq given-back)
+                               (not (or due? waiting))
+                               (< (count refresh-retry-delays-ms) tries))
+                          (assoc :waiting retry-id)))))]
+    (when (= retry-id waiting)
+      (schedule-retry! store session retry-id (max 0 (- (+ failed-at refresh-retry-pause-ms)
+                                                        (System/currentTimeMillis)))))
+    (if due?
+      stale-queries
+      (remove (comp given-back :db/id) stale-queries))))
 
 (defn- handle-refresh! [store sess-id event debug-info]
   (e2e-tracer/invalidator-tracking-step! {:tx-id (:tx-id event)
                                           :tx-created-at (:tx-created-at event)
                                           :name "start-refresh"
                                           :attributes {:session-id sess-id}})
-  (let [auth (get-auth! store sess-id)
+  (let [start (System/currentTimeMillis)
+        session (rs/session store sess-id)
+        auth (get-auth! store sess-id)
         app-id (-> auth :app :id)
         current-user (-> auth :user)
         admin? (-> auth :admin?)
+        stale-queries (take-queries! store session (rs/get-stale-instaql-queries store app-id sess-id))
+        _ (reset! debug-info {::unsent stale-queries})
         {:keys [attrs table-info]} (get-attrs (:app auth))
-        stale-queries (rs/get-stale-instaql-queries store app-id sess-id)
         opts {:store store
               :app-id app-id
               :current-user current-user
@@ -499,12 +595,16 @@
               :admin? admin?}
         processed-tx-id (rs/get-processed-tx-id store app-id)
         processed-isn (rs/get-processed-isn store app-id)
-        _ (reset! debug-info {:processed-tx-id processed-tx-id
-                              :processed-isn processed-isn
-                              :instaql-queries (map :instaql-query/query stale-queries)})
-        recompute-results (->> stale-queries
-                               (ua/pmap (partial recompute-instaql-query! opts))
-                               (held-results store app-id sess-id stale-queries))
+        _ (swap! debug-info assoc
+                 :processed-tx-id processed-tx-id
+                 :processed-isn processed-isn
+                 :instaql-queries (map :instaql-query/query stale-queries))
+        timeout-ms (receive-timeout-ms app-id)
+        ;; Leaves time to send what is done
+        recompute-timeout-ms (- timeout-ms (min 500 (quot timeout-ms 10)))
+        recomputed (recompute-instaql-queries! opts stale-queries (+ start recompute-timeout-ms))
+        failed (remove :result recomputed)
+        recompute-results (held-results store app-id sess-id recomputed)
         {computations true spam false} (group-by :result-changed? recompute-results)
         num-spam (count spam)
         num-computations (count computations)
@@ -512,6 +612,7 @@
         tracer-attrs {:num-recomputations num-recomputations
                       :num-spam num-spam
                       :num-computations num-computations
+                      :num-failed (count failed)
                       :dropped-spam? true
                       :tx-latency-ms (e2e-tracer/tx-latency-ms (:tx-created-at event))}
         {prev-attrs-hash :session/attrs-hash
@@ -529,31 +630,98 @@
                                          :duration-ms duration-ms
                                          :instaql-topic? instaql-topic?}}))
 
-    (when (and can-skip-attrs? attrs-changed?)
-      (rs/assoc-session! store sess-id :session/attrs-hash attrs-hash))
     (e2e-tracer/invalidator-tracking-step! {:tx-id (:tx-id event)
                                             :tx-created-at (:tx-created-at event)
                                             :name "finish-refresh-queries"
                                             :attributes (assoc tracer-attrs
                                                                :session-id sess-id)})
-    (if (or (seq computations) attrs-changed?)
+    (swap! debug-info assoc
+           ::sent (map :stale-query (filter :result recomputed))
+           ::unsent (map :stale-query failed))
+    (when (or (seq computations) attrs-changed?)
       (tracer/with-span! {:name "handle-refresh/send-event!"
                           :attributes tracer-attrs}
-        (rs/send-event! store app-id sess-id (with-meta
-                                               (cond->
-                                                   {:op :refresh-ok
-                                                    :processed-tx-id processed-tx-id
-                                                    :processed-isn processed-isn
-                                                    :computations (vec computations)}
-                                                 (or (not can-skip-attrs?) attrs-changed?)
-                                                 (assoc :attrs attrs))
-                                               {:tx-id (:tx-id event)
-                                                :tx-created-at (:tx-created-at event)
-                                                :session-id sess-id})))
-      (when (flags/throttle-refresh? app-id)
-        (let [throttle-ms (flags/refresh-throttle-ms)]
-          (tracer/add-data! {:attributes {:throttle-ms throttle-ms}})
-          (grouped-queue/return-throttle throttle-ms))))))
+        (try
+          (rs/send-event! store app-id sess-id (with-meta
+                                                 (cond->
+                                                     {:op :refresh-ok
+                                                      :processed-tx-id processed-tx-id
+                                                      :processed-isn processed-isn
+                                                      :computations (vec computations)}
+                                                   (or (not can-skip-attrs?) attrs-changed?)
+                                                   (assoc :attrs attrs))
+                                                 {:tx-id (:tx-id event)
+                                                  :tx-created-at (:tx-created-at event)
+                                                  :session-id sess-id}))
+          (catch InterruptedException e
+            ;; Only the wait has timed out, the message is still delivered
+            (throw e))
+          (catch Throwable t
+            (swap! debug-info assoc ::sent nil ::unsent stale-queries)
+            (throw t)))))
+    (when (and can-skip-attrs? attrs-changed?)
+      (rs/assoc-session! store sess-id :session/attrs-hash attrs-hash))
+    (when (seq failed)
+      (if-some [error (some :error failed)]
+        (throw error)
+        (ex/throw-operation-timeout! :refresh-query recompute-timeout-ms)))
+    (when (and (empty? computations)
+               (not attrs-changed?)
+               (flags/throttle-refresh? app-id))
+      (let [throttle-ms (flags/refresh-throttle-ms)]
+        (tracer/add-data! {:attributes {:throttle-ms throttle-ms}})
+        (grouped-queue/return-throttle throttle-ms)))))
+
+(defn- retry-refresh!
+  "Refreshes the session again after a while, unless such a refresh is waiting
+   already or `refresh-retry-delays-ms` are used up. They start over when a
+   query fails that was not given back before. Returns true once they are used
+   up, and not again until they have started over."
+  [store {:session/keys [refresh-retry] :as session} eids]
+  (let [retry-id (random-uuid)
+        max-tries (count refresh-retry-delays-ms)
+        [before {:keys [tries waiting]}]
+        (swap-vals! refresh-retry
+                    (fn [{:keys [tries waiting given-back] :as retry}]
+                      (let [new? (not (set/subset? eids given-back))
+                            tries (if new? 0 tries)]
+                        (cond-> (assoc retry
+                                       :given-back (into given-back eids)
+                                       :failed-at (System/currentTimeMillis))
+                          (or new? (not waiting))
+                          (assoc :tries (inc tries)
+                                 :waiting (when (< tries max-tries)
+                                            retry-id))))))]
+    (when (= retry-id waiting)
+      (schedule-retry! store session retry-id (nth refresh-retry-delays-ms (dec tries))))
+    (and (not= tries (:tries before))
+         (= tries (inc max-tries)))))
+
+(defn- settle-sent!
+  "Takes the queries whose results the refresh has sent out of those that were
+   given back. Once none is left, the retries start over."
+  [{:session/keys [refresh-retry]} {::keys [sent unsent]}]
+  (when sent
+    (swap! refresh-retry (fn [retry]
+                           (let [{:keys [given-back] :as retry} (update retry :given-back #(reduce disj % (map :db/id sent)))]
+                             (cond-> retry
+                               (and (empty? unsent) (empty? given-back))
+                               (assoc :tries 0 :waiting nil)))))))
+
+(defn- handle-failed-refresh!
+  "Gives back the queries that the refresh has not sent and has the session
+   refreshed again. Returns whether to tell the client that it failed."
+  [store sess-id {::keys [sent unsent] :as info}]
+  (let [session (rs/session store sess-id)]
+    (when-some [app-id (-> session :session/auth :app :id)]
+      (settle-sent! session info)
+      (when (or (not sent) (seq unsent))
+        ;; Without `unsent` it failed before it took its queries
+        (let [eids (into #{}
+                         (map :db/id)
+                         (or unsent (rs/get-stale-instaql-queries store app-id sess-id)))]
+          (rs/give-back-queries! store app-id sess-id eids)
+          (retry-refresh! store session eids))))))
 
 ;; -----
 ;; transact
@@ -1045,7 +1213,7 @@
 
 (declare on-close)
 
-(defn- handle-instant-exception [store session app-id original-event instant-ex debug-info]
+(defn- handle-instant-exception [store session app-id original-event instant-ex debug-info tell-client?]
   (let [sess-id (:session/id session)
         q (:receive-q (:session/socket session))
         {:keys [client-event-id]} original-event
@@ -1075,17 +1243,18 @@
          ::ex/param-malformed
 
          ::ex/validation-failed)
-        (receive-queue/put! q
-                            {:op :error
-                             :app-id app-id
-                             :status 400
-                             :client-event-id client-event-id
-                             :original-event (merge original-event
-                                                    debug-info)
-                             :type (keyword (name type))
-                             :message message
-                             :hint hint
-                             :session-id sess-id})
+        (when tell-client?
+          (receive-queue/put! q
+                              {:op :error
+                               :app-id app-id
+                               :status 400
+                               :client-event-id client-event-id
+                               :original-event (merge original-event
+                                                      debug-info)
+                               :type (keyword (name type))
+                               :message message
+                               :hint hint
+                               :session-id sess-id}))
 
         (::ex/socket-missing
          ::ex/connection-closed)
@@ -1102,19 +1271,20 @@
 
         (do
           (tracer/add-exception! instant-ex {:escaping? false})
-          (receive-queue/put! q
-                              {:op :error
-                               :app-id app-id
-                               :status 500
-                               :client-event-id client-event-id
-                               :original-event (merge original-event
-                                                      debug-info)
-                               :type (keyword (name type))
-                               :message message
-                               :hint hint
-                               :session-id sess-id}))))))
+          (when tell-client?
+            (receive-queue/put! q
+                                {:op :error
+                                 :app-id app-id
+                                 :status 500
+                                 :client-event-id client-event-id
+                                 :original-event (merge original-event
+                                                        debug-info)
+                                 :type (keyword (name type))
+                                 :message message
+                                 :hint hint
+                                 :session-id sess-id})))))))
 
-(defn- handle-uncaught-err [session app-id original-event root-err debug-info]
+(defn- handle-uncaught-err [session app-id original-event root-err debug-info tell-client?]
   (let [sess-id (:session/id session)
         q (:receive-q (:session/socket session))
         {:keys [client-event-id]} original-event]
@@ -1123,15 +1293,16 @@
       ;; Don't send an error if we failed to send the error or we'll get into an
       ;; infinite loop of errors
       (tracer/add-data! {:attributes {:error-on-error true}})
-      (receive-queue/put! q
-                          {:op :error
-                           :app-id app-id
-                           :client-event-id client-event-id
-                           :status 500
-                           :original-event (merge original-event
-                                                  debug-info)
-                           :message "Yikes, something broke on our end! Sorry about that."
-                           :session-id sess-id}))))
+      (when tell-client?
+        (receive-queue/put! q
+                            {:op :error
+                             :app-id app-id
+                             :client-event-id client-event-id
+                             :status 500
+                             :original-event (merge original-event
+                                                    debug-info)
+                             :message "Yikes, something broke on our end! Sorry about that."
+                             :session-id sess-id})))))
 
 (defn handle-receive-attrs [store session event metadata]
   (let [{:keys [session/socket]} session
@@ -1160,9 +1331,7 @@
               in-progress-stmts (sql/make-statement-tracker)
               debug-info (atom nil)
               app-id (-> session :session/auth :app :id)
-              timeout-ms (or (when app-id
-                               (flags/handle-receive-timeout app-id))
-                             handle-receive-timeout-ms)
+              timeout-ms (receive-timeout-ms app-id)
               event-fut (binding [sql/*in-progress-stmts* in-progress-stmts]
                           (if-not (flags/use-more-vfutures?)
                             (ua/tracked-future (handle-event store
@@ -1182,7 +1351,9 @@
           (try
             (let [ret (deref event-fut timeout-ms ::timeout)]
               (if-not (= ::timeout ret)
-                ret
+                (do
+                  (settle-sent! session @debug-info)
+                  ret)
                 (let [in-progress-count (count @(:stmts in-progress-stmts))
                       _ (sql/cancel-in-progress in-progress-stmts (flags/statement-cancel-wait-ms))
                       cancel-res (future-cancel event-fut)]
@@ -1206,19 +1377,25 @@
                     app-id (some-> (rs/session store (:session/id session))
                                    :session/auth
                                    :app
-                                   :id)]
+                                   :id)
+                    info @debug-info
+                    tell-client? (or (not= :refresh (:op event))
+                                     (handle-failed-refresh! store (:session/id session) info))
+                    info (dissoc info ::sent ::unsent)]
                 (cond
                   instant-ex (handle-instant-exception store
                                                        session
                                                        app-id
                                                        original-event
                                                        instant-ex
-                                                       @debug-info)
+                                                       info
+                                                       tell-client?)
                   :else (handle-uncaught-err session
                                              app-id
                                              original-event
                                              root-err
-                                             @debug-info))))
+                                             info
+                                             tell-client?))))
             (finally
               (remove-pending-handler session handler-id))))))))
 
@@ -1256,7 +1433,16 @@
 (defn on-open [store {sess-id :id :as socket}]
   (tracer/with-span! {:name "socket/on-open"
                       :attributes {:session-id sess-id}}
-    (rs/assoc-session! store sess-id :session/socket socket)))
+    (rs/assoc-session! store sess-id
+                       :session/socket socket
+                       :session/refresh-retry (atom {:tries 0
+                                                       ;; id of the retry that waits
+                                                       :waiting nil
+                                                       ;; the next refresh is a retry
+                                                       :due? false
+                                                       ;; eids that only a retry runs
+                                                       :given-back #{}
+                                                       :failed-at nil}))))
 
 (defn on-message [{:keys [id receive-q data]}]
   (receive-queue/put! receive-q (-> (<-json data true)

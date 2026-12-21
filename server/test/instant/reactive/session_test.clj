@@ -94,13 +94,15 @@
                                  :receive-q        receive-q
                                  :ping-job         (future)
                                  :pending-handlers (session/create-pending-handlers)}
-                query-reactive  rq/instaql-query-reactive!]
+                query-reactive  rq/instaql-query-reactive!
+                ;; The queue's workers don't have the binding
+                query-results   (atom {})]
             (session/on-open store socket)
             (session/on-open store socket-2)
             (session/on-open store socket-3)
 
             (binding [*store*                 store
-                      *instaql-query-results* (atom {})]
+                      *instaql-query-results* query-results]
               (with-redefs [receive-queue/receive-q receive-q
                             eph/room-maps           eph-room-maps
                             eph/hz                  eph-hz
@@ -109,7 +111,7 @@
                             rq/instaql-query-reactive!
                             (fn [store {:keys [session-id] :as base-ctx} instaql-query return-type inference?]
                               (let [res (query-reactive store base-ctx instaql-query return-type inference?)]
-                                (swap! *instaql-query-results* assoc-in [session-id instaql-query] res)
+                                (swap! query-results assoc-in [session-id instaql-query] res)
                                 res))]
                 (try
                   (f store {:socket   socket
@@ -1029,6 +1031,633 @@
         (is (= :error (:op (read-msg socket))))
         (is (seq (get-subscriptions-for-app-id store app-id)))
         (is (= @after-add (query-datoms store app-id)))))))
+
+;; ----------------------------------------------
+;; Refreshes that fail
+
+(def ^:private failing-refresh-queries
+  (mapv (fn [title] {:movie {:$ {:where {:title title}}}})
+        ["RoboCop" "Predator" "Die Hard"]))
+
+(defn- mark-all-stale!
+  "Marks every query of the app stale, as a write that they all match."
+  [store app-id]
+  (rs/mark-stale-topics! store app-id 0 (instant.isn/test-isn 0) '[[#{:ea} _ _ _]] {}))
+
+(defn- with-failing-refresh
+  "Calls `f` with a session that holds `failing-refresh-queries`, all stale, and
+   an atom with what a run of a query does first: a map of query to function.
+   The three retries follow after 50 ms each, a further one after a second."
+  [f]
+  (with-session
+    (fn [store {:keys [socket movies-app-id]}]
+      (let [before-run (atom {})
+            permissioned-query iq/permissioned-query]
+        (blocking-send-msg :init-ok socket {:op :init
+                                            :app-id movies-app-id
+                                            :versions {session/core-version-key "0.20.5"}})
+        (doseq [q failing-refresh-queries]
+          (blocking-send-msg :add-query-ok socket {:op :add-query :q q}))
+        (mark-all-stale! store movies-app-id)
+        (with-redefs [session/refresh-retry-delays-ms [50 50 50]
+                      session/refresh-retry-pause-ms 1000
+                      iq/permissioned-query (fn [ctx q]
+                                              (when-some [run-first (get @before-run q)]
+                                                (run-first))
+                                              (permissioned-query ctx q))]
+          (f store socket movies-app-id before-run))))))
+
+(defn- clear-hashes!
+  "Makes the next result of each query of the session count as changed."
+  [store app-id sess-id]
+  (rs/transact! "test/clear-hashes"
+                (rs/app-conn store app-id)
+                (for [q (rs/session-instaql-queries store app-id sess-id)]
+                  [:db.fn/retractAttribute
+                   [:instaql-query/session-id+query [sess-id q]]
+                   :instaql-query/hash])))
+
+(defn- refresh! [socket]
+  (receive-queue/put! {:op :refresh :session-id (:id socket)}))
+
+(defn- refreshed-queries [msg]
+  (is (= :refresh-ok (:op msg)))
+  (set (map :instaql-query (:computations msg))))
+
+(defn- fail! []
+  (throw (ex-info "Run failed" {})))
+
+(defn- fail-times
+  "A function that throws the first `n` times."
+  [n]
+  (let [left (atom n)]
+    #(when (<= 0 (swap! left dec))
+       (fail!))))
+
+(defn- quiet?
+  "Whether the socket is sent nothing for `ms`."
+  [{:keys [ws-conn]} ms]
+  (= :timeout (ua/<!!-timeout ws-conn ms)))
+
+(deftest failed-query-keeps-no-other-result-back
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries]
+        (clear-hashes! store app-id (:id socket))
+        (reset! before-run {q-1 (fail-times 1)})
+        (refresh! socket)
+        (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+        (is (= #{q-1} (refreshed-queries (read-msg socket))) "The retry sends the third")
+        (is (quiet? socket 200))
+        (is (empty? (rs/get-stale-instaql-queries store app-id (:id socket))))))))
+
+(deftest slow-query-keeps-no-other-result-back
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            slow (atom 2)]
+        (clear-hashes! store app-id (:id socket))
+        (reset! before-run {q-1 #(when (<= 0 (swap! slow dec))
+                                   (Thread/sleep 5000))
+                            q-2 (fail-times 1)})
+        (with-redefs [session/handle-receive-timeout-ms 1000]
+          (refresh! socket)
+          (is (= #{q-3} (refreshed-queries (read-msg socket))))
+          (is (= #{q-2} (refreshed-queries (read-msg socket)))
+              "The query is slow in the retry too")
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))
+
+(deftest slow-start-of-a-refresh-counts-against-its-queries
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            get-attrs session/get-attrs
+            slow (atom 1)]
+        (clear-hashes! store app-id (:id socket))
+        (reset! before-run {q-1 #(when (<= 0 (swap! slow dec))
+                                   (Thread/sleep 5000))})
+        (with-redefs [session/handle-receive-timeout-ms 1000
+                      session/get-attrs (fn [app]
+                                          (Thread/sleep 400)
+                                          (get-attrs app))]
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))
+
+(deftest slow-query-has-its-statements-canceled
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            canceled (promise)]
+        (clear-hashes! store app-id (:id socket))
+        (reset! before-run
+                {q-1 #(when-not (realized? canceled)
+                        (try
+                          (sql/select (aurora/conn-pool :read) ["select pg_sleep(5)"])
+                          (catch Throwable t
+                            (deliver canceled (ex/find-instant-exception t))
+                            (throw t))))})
+        (with-redefs [session/handle-receive-timeout-ms 1000]
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (some? (deref canceled 1000 nil)))
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))
+
+(deftest timed-out-refresh-heals-every-query
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (clear-hashes! store app-id (:id socket))
+      (let [first-call? (atom true)
+            recompute @#'session/recompute-instaql-queries!]
+        (with-redefs [session/handle-receive-timeout-ms 500
+                      ;; The runs are through and nothing is sent
+                      session/recompute-instaql-queries!
+                      (fn [& args]
+                        (let [recomputed (apply recompute args)]
+                          (when (compare-and-set! first-call? true false)
+                            (Thread/sleep 5000))
+                          recomputed))]
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket))))
+          (is (not @first-call?))
+          (is (quiet? socket 200)))))))
+
+(deftest refresh-that-fails-before-its-queries-run-heals
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (clear-hashes! store app-id (:id socket))
+      (let [get-attrs session/get-attrs
+            fail-first (fail-times 1)]
+        (with-redefs [session/get-attrs (fn [app]
+                                          (fail-first)
+                                          (get-attrs app))]
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket)))))))))
+
+(deftest retry-that-fails-before-its-queries-run-leaves-them-to-the-next
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            get-attrs session/get-attrs
+            fail-retry (atom (fn []))]
+        (with-redefs [session/get-attrs (fn [app]
+                                          (@fail-retry)
+                                          (get-attrs app))]
+          (doseq [[failing-retries out-of-retries?] [[1 false] [3 true]]]
+            (testing (str failing-retries " of the retries")
+              (mark-all-stale! store app-id)
+              (clear-hashes! store app-id (:id socket))
+              (reset! before-run {q-1 (fn []
+                                        (reset! before-run {})
+                                        (reset! fail-retry (fail-times failing-retries))
+                                        (fail!))})
+              (refresh! socket)
+              (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+              (when out-of-retries?
+                (is (= :error (:op (read-msg socket))))
+                (is (= [(:id socket)] (mark-all-stale! store app-id)))
+                (refresh! socket))
+              (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))))
+
+(deftest late-run-of-a-query-given-back-changes-nothing
+  (with-stale-query
+    (fn [store socket app-id _r]
+      (let [eid (:db/id (first (rs/get-stale-instaql-queries store app-id (:id socket))))
+            given-back (atom nil)
+            give-back! (fn []
+                         (rs/give-back-queries! store app-id (:id socket) #{eid})
+                         (reset! given-back (query-datoms store app-id)))]
+        (doseq [[v mode] [[#'iq/permissioned-query :before]
+                          [#'iq/permissioned-query :after]
+                          [#'rs/record-datalog-query-finish! :before]
+                          [#'rs/add-instaql-query! :before]]]
+          (testing (str v " " mode)
+            (refresh-beside store socket v mode give-back!)
+            (is (= @given-back (query-datoms store app-id)))
+            (is (nil? (a/poll! (:ws-conn socket))) "Its result is not sent")))
+        (testing "a result that was recorded and not sent"
+          (refresh-beside store socket #'rs/add-instaql-query! :after give-back!)
+          (is (= @given-back (query-datoms store app-id)))
+          (is (nil? (a/poll! (:ws-conn socket)))))
+        (testing "the next run sends its result"
+          (is (= #{(:kw-q query-1987)}
+                 (refreshed-queries (blocking-send-msg :refresh-ok socket {:op :refresh})))))))))
+
+(deftest retries-stop-after-three-and-tell-the-client-once
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            runs (atom 0)]
+        (clear-hashes! store app-id (:id socket))
+        (reset! before-run {q-1 (fn []
+                                  (swap! runs inc)
+                                  (fail!))})
+        (refresh! socket)
+        (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+        (let [{:keys [op original-event]} (read-msg socket)]
+          (is (= :error op))
+          (is (= :refresh (:op original-event)))
+          (is (not-any? #(= "instant.reactive.session" (namespace %)) (keys original-event))))
+        (is (= 4 @runs))
+        (is (quiet? socket 300))
+        (is (= 4 @runs) "Nothing is scheduled after the third retry")
+
+        (testing "writes after that run the query once, after the pause and without an error"
+          (is (= [(:id socket)] (mark-all-stale! store app-id)))
+          (dotimes [_ 10]
+            (mark-all-stale! store app-id)
+            (refresh! socket)
+            (Thread/sleep 5))
+          (is (= 4 @runs))
+          (is (quiet? socket 1000))
+          (is (= 5 @runs)))
+
+        (testing "a write inside the pause heals the query at its end"
+          (mark-all-stale! store app-id)
+          (refresh! socket)
+          (is (quiet? socket 100))
+          (is (= 5 @runs))
+          (reset! before-run {})
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))
+
+        (testing "a success gives the retries back"
+          (reset! before-run {q-1 (fail-times 3)})
+          (mark-all-stale! store app-id)
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))
+
+(deftest query-that-fails-beside-one-out-of-retries-has-its-own
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries]
+        (with-redefs [session/refresh-retry-pause-ms 60000]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 fail!})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= :error (:op (read-msg socket))))
+
+          (swap! before-run assoc q-2 (fail-times 1))
+          (mark-all-stale! store app-id)
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= #{q-3} (refreshed-queries (read-msg socket))))
+          (is (= #{q-2} (refreshed-queries (read-msg socket)))))))))
+
+(deftest query-whose-run-never-began-beside-one-out-of-retries-has-its-own
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            get-attrs session/get-attrs
+            fail-start (atom (fn []))]
+        (with-redefs [session/refresh-retry-pause-ms 60000
+                      session/get-attrs (fn [app]
+                                          (@fail-start)
+                                          (get-attrs app))]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 fail!})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= :error (:op (read-msg socket))))
+
+          (reset! fail-start (fail-times 1))
+          (mark-all-stale! store app-id)
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket)))))))))
+
+(deftest writes-between-retries-do-not-wait-for-a-slow-query
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            runs (atom 0)]
+        (reset! before-run {q-1 (fn []
+                                  (swap! runs inc)
+                                  (Thread/sleep 5000))})
+        (with-redefs [session/handle-receive-timeout-ms 1000
+                      session/refresh-retry-delays-ms [60000]]
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (dotimes [_ 3]
+            (mark-all-stale! store app-id)
+            (clear-hashes! store app-id (:id socket))
+            (refresh! socket)
+            (is (= #{q-2 q-3} (refreshed-queries (ua/<!!-timeout (:ws-conn socket) 500)))))
+          (is (= 1 @runs)))))))
+
+(deftest retry-combined-with-another-refresh-runs-the-query-given-back
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            held (promise)
+            release (promise)]
+        (with-redefs [session/refresh-retry-delays-ms [200]]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 (fail-times 1)})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+
+          (swap! before-run assoc q-2 (fn []
+                                        (deliver held true)
+                                        @release))
+          (mark-all-stale! store app-id)
+          (refresh! socket)
+          (is (deref held 1000 false))
+          ;; The retry is put meanwhile, and a write's refresh after it
+          (Thread/sleep 300)
+          (refresh! socket)
+          (deliver release true)
+          (is (= #{q-1} (refreshed-queries (read-msg socket)))))))))
+
+(deftest timed-out-refresh-that-goes-on-later-takes-no-update
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (clear-hashes! store app-id (:id socket))
+      (let [get-attrs session/get-attrs
+            first-call? (atom true)
+            woke (promise)]
+        (with-redefs [session/handle-receive-timeout-ms 300
+                      session/refresh-retry-delays-ms [600]
+                      ;; A cancel does not interrupt the first call
+                      session/get-attrs (fn [app]
+                                          (when (compare-and-set! first-call? true false)
+                                            (let [end (+ (System/currentTimeMillis) 600)]
+                                              (while (< (System/currentTimeMillis) end)
+                                                (Thread/yield)))
+                                            (deliver woke true))
+                                          (get-attrs app))]
+          (refresh! socket)
+          (is (deref woke 2000 false))
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket)))))))))
+
+(deftest timed-out-refresh-that-goes-on-after-its-runs-keeps-the-retry
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (clear-hashes! store app-id (:id socket))
+      (let [first-call? (atom true)
+            recompute @#'session/recompute-instaql-queries!]
+        (with-redefs [session/handle-receive-timeout-ms 300
+                      session/refresh-retry-delays-ms [600]
+                      ;; A cancel does not interrupt the first call
+                      session/recompute-instaql-queries!
+                      (fn [& args]
+                        (let [recomputed (apply recompute args)]
+                          (when (compare-and-set! first-call? true false)
+                            (let [end (+ (System/currentTimeMillis) 600)]
+                              (while (< (System/currentTimeMillis) end)
+                                (Thread/yield))))
+                          recomputed))]
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket)))))))))
+
+(deftest late-retry-outlives-the-refresh-that-schedules-it
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            get-attrs session/get-attrs
+            slow? (atom false)]
+        (with-redefs [session/handle-receive-timeout-ms 300
+                      session/get-attrs (fn [app]
+                                          (when (compare-and-set! slow? true false)
+                                            (Thread/sleep 5000))
+                                          (get-attrs app))]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 fail!})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= :error (:op (read-msg socket))))
+          (reset! before-run {})
+          (reset! slow? true)
+          (refresh! socket)
+          (is (= #{q-1} (refreshed-queries (read-msg socket))))
+          (is (not @slow?)))))))
+
+(deftest refresh-that-times-out-while-it-sends-is-sent-once
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (let [slow? (atom true)
+            send-json! ws/send-json!]
+        (with-redefs [session/handle-receive-timeout-ms 300
+                      ws/send-json! (fn [& args]
+                                      (apply send-json! args)
+                                      (when (compare-and-set! slow? true false)
+                                        (Thread/sleep 5000)))]
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket))))
+          (is (quiet? socket 600))
+          (is (not @slow?)))))))
+
+(deftest refresh-whose-send-fails-is-sent-by-the-retry
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (let [send-json! ws/send-json!
+            fail-first (fail-times 1)]
+        (with-redefs [ws/send-json! (fn [& args]
+                                      (fail-first)
+                                      (apply send-json! args))]
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket))))
+          (is (quiet? socket 200))))
+      (testing "at most three times"
+        (let [sends (atom 0)]
+          (with-redefs [ws/send-json! (fn [_app-id msg _conn]
+                                        (when (= :refresh-ok (:op msg))
+                                          (swap! sends inc)
+                                          (throw (IOException. "Write failed"))))]
+            (mark-all-stale! store app-id)
+            (clear-hashes! store app-id (:id socket))
+            (refresh! socket)
+            (Thread/sleep 600)
+            (is (= 4 @sends))))))))
+
+(deftest retry-that-times-out-while-it-sends-heals-its-query
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            slow? (atom false)
+            send-json! ws/send-json!]
+        (with-redefs [session/handle-receive-timeout-ms 300
+                      session/refresh-retry-delays-ms [50]
+                      session/refresh-retry-pause-ms 60000
+                      ws/send-json! (fn [& args]
+                                      (apply send-json! args)
+                                      (when (compare-and-set! slow? true false)
+                                        (Thread/sleep 5000)))]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 (fn []
+                                    (reset! before-run {q-1 #(reset! slow? true)})
+                                    (fail!))})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= #{q-1} (refreshed-queries (read-msg socket))))
+          (is (quiet? socket 500) "The client is sent no error")
+          (reset! before-run {})
+          (mark-all-stale! store app-id)
+          (clear-hashes! store app-id (:id socket))
+          (refresh! socket)
+          (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket)))))))))
+
+(deftest rate-limited-refresh-beside-a-query-out-of-retries-heals
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            limited? (atom true)]
+        (with-redefs [session/refresh-retry-pause-ms 60000]
+          (clear-hashes! store app-id (:id socket))
+          (reset! before-run {q-1 fail!})
+          (refresh! socket)
+          (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))
+          (is (= :error (:op (read-msg socket))))
+          (with-redefs [flags/app-rate-limited? (fn [_] (compare-and-set! limited? true false))]
+            (mark-all-stale! store app-id)
+            (refresh! socket)
+            (is (= #{q-2 q-3} (refreshed-queries (read-msg socket))))))))))
+
+(deftest any-write-heals-a-query-whose-topic-does-not-match-it
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (binding [flags/*toggle-overrides* {:filter-query true}]
+        (with-redefs [session/refresh-retry-delays-ms []
+                      topics/extract-entities-after (fn [_] {"users" {(str (random-uuid)) {}}})]
+          (reset! before-run {(first failing-refresh-queries) fail!})
+          (refresh! socket)
+          (is (= :error (:op (read-msg socket))))
+          (is (= [(:id socket)]
+                 (rs/mark-stale-topics! store app-id 0 (instant.isn/test-isn 0)
+                                        [[#{:ea} #{(random-uuid)} #{(random-uuid)} #{1}]]
+                                        {:wal-logs [{}]}))))))))
+
+(deftest write-that-only-a-rule-reads-heals-a-query-out-of-retries
+  (with-session
+    (fn [store {:keys [socket zeneca-app-id zeneca-resolver]}]
+      (let [q {:bookshelves {}}
+            write! #(rs/mark-stale-topics! store zeneca-app-id 0 (instant.isn/test-isn 0)
+                                           [[#{:ea}
+                                             #{(resolvers/->uuid zeneca-resolver "eid-alex")}
+                                             #{(resolvers/->uuid zeneca-resolver :users/handle)}
+                                             #{"alex"}]]
+                                           {})]
+        (rule-model/put! {:app-id zeneca-app-id
+                          :code {:bookshelves {:allow {:view "'alex' in data.ref('users.handle')"}}}})
+        (blocking-send-msg :init-ok socket {:op :init
+                                            :app-id zeneca-app-id
+                                            :versions {session/core-version-key "0.20.5"}})
+        (blocking-send-msg :add-query-ok socket {:op :add-query :q q})
+        (is (= [(:id socket)] (write!)))
+        (with-redefs [session/refresh-retry-delays-ms []
+                      d/query (fn [& _] (fail!))]
+          (refresh! socket)
+          (is (= :error (:op (read-msg socket)))))
+        (is (= [(:id socket)] (write!)))))))
+
+(deftest any-write-heals-a-query-whose-runs-never-began
+  (with-failing-refresh
+    (fn [store socket app-id _before-run]
+      (let [sess-id (:id socket)]
+        (clear-hashes! store app-id sess-id)
+        (is (empty? (mark-all-stale! store app-id))
+            "The write that made the queries stale took their subscriptions")
+        (with-redefs [session/get-attrs (fn [_app] (fail!))]
+          (refresh! socket)
+          (is (= :error (:op (read-msg socket)))))
+        (is (= [sess-id]
+               (rs/mark-stale-topics! store app-id 0 (instant.isn/test-isn 0)
+                                      [[#{:ea} #{(random-uuid)} #{(random-uuid)} #{1}]]
+                                      {})))
+        (refresh! socket)
+        (is (= (set failing-refresh-queries) (refreshed-queries (read-msg socket))))
+        (is (empty? (rs/mark-stale-topics! store app-id 0 (instant.isn/test-isn 0)
+                                           [[#{:ea} #{(random-uuid)} #{(random-uuid)} #{1}]]
+                                           {}))
+            "A run that succeeds ends the subscription to any write")))))
+
+(deftest failed-refresh-leaves-queries-as-the-client-left-them
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [[q-1 q-2 q-3] failing-refresh-queries
+            held (promise)
+            release (promise)
+            after-changes (atom nil)
+            _ (clear-hashes! store app-id (:id socket))
+            eids (fn []
+                   (into {}
+                         (map (fn [q]
+                                [q (ds/entid @(rs/app-conn store app-id)
+                                             [:instaql-query/session-id+query [(:id socket) q]])]))
+                         failing-refresh-queries))]
+        (reset! before-run {q-1 (fn []
+                                  (deliver held true)
+                                  @release
+                                  (fail!))})
+        (refresh! socket)
+        (is (deref held 1000 false))
+        (reset! before-run {})
+        (doseq [q [q-1 q-2]]
+          (blocking-send-msg :remove-query-ok socket {:op :remove-query :q q}))
+        (blocking-send-msg :add-query-ok socket {:op :add-query :q q-1})
+        (reset! after-changes (eids))
+        (deliver release true)
+        (is (= #{q-3} (refreshed-queries (read-msg socket)))
+            "Only the query that the client left alone is sent")
+        (is (quiet? socket 300))
+        (is (= @after-changes (eids)))
+        (is (nil? (get (eids) q-2)))
+        (is (= #{q-1 q-3} (rs/session-instaql-queries store app-id (:id socket))))
+        (is (empty? (rs/get-stale-instaql-queries store app-id (:id socket))))))))
+
+(defn- has-conn? [{:keys [conns]} app-id]
+  (contains? conns app-id))
+
+(deftest refresh-of-a-session-closed-while-it-runs-leaves-nothing
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (let [held (promise)
+            interrupted (promise)]
+        (reset! before-run {(first failing-refresh-queries)
+                            (fn []
+                              (deliver held true)
+                              (try
+                                (Thread/sleep 5000)
+                                (catch InterruptedException e
+                                  (deliver interrupted true)
+                                  (throw e))))})
+        (refresh! socket)
+        (is (deref held 1000 false))
+        (session/on-close store socket)
+        (is (deref interrupted 1000 false))
+        (is (quiet? socket 300))
+        (is (nil? (rs/session store (:id socket))))
+        (is (empty? (query-datoms store app-id)))))))
+
+(deftest failed-refresh-of-a-closed-session-leaves-nothing
+  (with-failing-refresh
+    (fn [store socket app-id before-run]
+      (testing "closed while a retry waits"
+        (let [runs (atom 0)]
+          (with-redefs [session/refresh-retry-delays-ms [200 200 200]]
+            (reset! before-run {(first failing-refresh-queries) (fn []
+                                                                  (swap! runs inc)
+                                                                  (fail!))})
+            (refresh! socket)
+            (test-util/wait-for #(some-> (rs/session store (:id socket))
+                                         :session/refresh-retry
+                                         deref
+                                         :waiting)
+                                1000
+                                10)
+            (session/on-close store socket)
+            (is (quiet? socket 400))
+            (is (= 1 @runs))
+            (is (nil? (rs/session store (:id socket))))
+            (is (false? (has-conn? store app-id))))))
+      (testing "closed before the queries are given back"
+        (is (nil? (#'session/handle-failed-refresh! store (:id socket) {})))
+        (rs/give-back-queries! store app-id (:id socket) #{1})
+        (is (false? (has-conn? store app-id)))))))
 
 (deftest refresh-throttles-when-flag-enabled
   (with-session

@@ -70,7 +70,8 @@
    :session/datalog-loader {}   ;; datalog-loader (from datalog.clj)
    :session/attrs-hash     {}   ;; last sent attrs’ hash
    ;; Whether to use schema inference for returning items vs lists
-   :session/inference?     {}})
+   :session/inference?     {}
+   :session/refresh-retry  {}}) ;; atom (from session.clj)
 
 (def
   ^{:doc
@@ -630,25 +631,85 @@
   "Whether the db holds the session's instaql query `q` with the eid. A query
    that is removed and added again gets a new eid. The eid names a query only
    together with its session and `q`: once the last session of an app has
-   left, the app gets a new conn, which numbers its entities from the start."
-  [db sess-id q eid]
-  (and (some? eid)
-       (= [sess-id q] (:v (d/find-datom db :eavt eid :instaql-query/session-id+query)))))
+   left, the app gets a new conn, which numbers its entities from the start.
+   With a version, only while the query is at that version."
+  ([db sess-id q eid]
+   (and (some? eid)
+        (= [sess-id q] (:v (d/find-datom db :eavt eid :instaql-query/session-id+query)))))
+  ([db sess-id q eid version]
+   (and (instaql-query-held? db sess-id q eid)
+        (= version (:v (d/find-datom db :eavt eid :instaql-query/version))))))
+
+(defn- records-run?
+  "Whether the db takes what the run of the ctx records: while it holds the
+   run's instaql query and, for a refresh, until the query is given back."
+  [db {:keys [session-id instaql-query instaql-query-eid v refresh?]}]
+  (if refresh?
+    (instaql-query-held? db session-id instaql-query instaql-query-eid v)
+    (instaql-query-held? db session-id instaql-query instaql-query-eid)))
 
 (defn bump-existing-instaql-version!
   "Bumps the version of the session's instaql query `q` with the eid and marks
-   it as not stale. Returns nil if the store no longer holds the query."
-  [store app-id sess-id q eid]
+   it as not stale. Returns nil if the store does not hold the query at that
+   version."
+  [store app-id sess-id q eid version]
   (let [conn   (app-conn store app-id)
         tx     [[:db.fn/call
                  (fn [db]
-                   (when (instaql-query-held? db sess-id q eid)
+                   (when (instaql-query-held? db sess-id q eid version)
                      [{:db/id eid
-                       :instaql-query/version (inc (:instaql-query/version (d/entity db eid)))
+                       :instaql-query/version (inc version)
                        :instaql-query/stale? false}]))]]
         report (transact! "store/bump-instaql-version!" conn tx)]
-    (when (instaql-query-held? (:db-after report) sess-id q eid)
+    (when (seq (:tx-data report))
       (d/entity (:db-after report) eid))))
+
+(defn- subscribe-to-any-write-tx-data
+  "Subscribes the instaql query to every write of the app."
+  [app-id sess-id eid version]
+  (let [datalog-query-eid (str "any-write-" eid)]
+    [{:db/id datalog-query-eid
+      :datalog-query/app-id app-id
+      :datalog-query/query [:any-write eid]
+      :datalog-query/topics '#{[_ _ _ _]}}
+     {:subscription/app-id app-id
+      :subscription/session-id sess-id
+      :subscription/v version
+      :subscription/instaql-query eid
+      :subscription/datalog-query datalog-query-eid}]))
+
+(defn- give-back-queries-tx-data
+  "Should be used in a db.fn/call. Returns transactions."
+  [db app-id sess-id eids]
+  (mapcat (fn [{eid :e}]
+            (let [{:instaql-query/keys [stale? version]} (d/entity db eid)
+                  subscribed? (some #(= [:any-write eid]
+                                        (-> (d/entity db (:e %))
+                                            :subscription/datalog-query
+                                            :datalog-query/query))
+                                    (d/datoms db :avet :subscription/instaql-query eid))]
+              (when (or stale? (contains? eids eid))
+                (concat [{:db/id eid
+                          :instaql-query/version (inc version)
+                          :instaql-query/stale? true}]
+                        (when (contains? eids eid)
+                          [[:db.fn/retractAttribute eid :instaql-query/hash]])
+                        (when-not subscribed?
+                          (subscribe-to-any-write-tx-data app-id sess-id eid (inc version)))))))
+          (d/datoms db :avet :instaql-query/session-id sess-id)))
+
+(defn give-back-queries!
+  "Has the next refresh of the session recompute its instaql queries with the
+   eids and send their results, and recompute those that are stale. A run of
+   theirs that is still going records nothing more. The write that made a
+   query stale took the subscriptions it matched, so each is subscribed to any
+   write until a run succeeds."
+  [store app-id sess-id eids]
+  ;; app-conn would make a conn for an app whose sessions have left
+  (when-some [conn (Map/.get (:conns store) app-id)]
+    (transact! "store/give-back-queries!"
+               conn
+               [[:db.fn/call give-back-queries-tx-data app-id sess-id eids]])))
 
 (defn set-instaql-topic! [store app-id sess-id q instaql-query-eid topic]
   (let [conn (app-conn store app-id)]
@@ -690,34 +751,35 @@
 
 (defn- clean-stale-subscriptions-tx-data
   "Should be used in a db.fn/call. Returns transactions.
-   Retracts subscriptions for an older version of an instaql query."
-  [db session-id instaql-query query-eid version]
-  (if (instaql-query-held? db session-id instaql-query query-eid)
+   Retracts subscriptions for an older version of the ctx's instaql query."
+  [db {:keys [instaql-query-eid v] :as ctx}]
+  (if (records-run? db ctx)
     (keep (fn [datom]
             (let [sub-version (:v (d/find-datom db :eavt (:e datom) :subscription/v))]
               (when (or (not sub-version)
-                        (< sub-version version))
+                        (< sub-version v))
                 [:db/retractEntity (:e datom)])))
-          (d/datoms db :avet :subscription/instaql-query query-eid))
+          (d/datoms db :avet :subscription/instaql-query instaql-query-eid))
     []))
 
 (defn- set-instaql-query-result-tx-data
   "Should be used in a db.fn/call. Returns transactions.
    Sets the hash for the query result."
-  [db session-id instaql-query query-eid result-hash]
-  (if (instaql-query-held? db session-id instaql-query query-eid)
-    [[:db/add query-eid :instaql-query/hash result-hash]]
+  [db {:keys [instaql-query-eid] :as ctx} result-hash]
+  (if (records-run? db ctx)
+    [[:db/add instaql-query-eid :instaql-query/hash result-hash]]
     []))
 
 (defn add-instaql-query!
   "Records the result of version `v` of the session's instaql query with the
-   eid. Records nothing for a query the store no longer holds."
-  [store {:keys [app-id session-id instaql-query instaql-query-eid v] :as _ctx} result-hash]
+   eid. Records nothing for a query the store no longer holds, or for a
+   refresh whose query was given back."
+  [store {:keys [app-id instaql-query-eid] :as ctx} result-hash]
   (let [conn            (app-conn store app-id)
         report          (transact! "store/add-instaql-query!"
                                    conn
-                                   [[:db.fn/call clean-stale-subscriptions-tx-data session-id instaql-query instaql-query-eid v]
-                                    [:db.fn/call set-instaql-query-result-tx-data session-id instaql-query instaql-query-eid result-hash]])
+                                   [[:db.fn/call clean-stale-subscriptions-tx-data ctx]
+                                    [:db.fn/call set-instaql-query-result-tx-data ctx result-hash]])
         hash-before     (:instaql-query/hash (d/entity (:db-before report) instaql-query-eid))
         hash-after      (:instaql-query/hash (d/entity (:db-after report) instaql-query-eid))
         result-changed? (or (not= hash-before hash-after)
@@ -956,15 +1018,15 @@
 (defn record-datalog-query-start!
   "Subscribes the instaql query of the ctx to the datalog query, which it
    creates if needed. Records nothing for an instaql query the store no
-   longer holds."
+   longer holds, or for a refresh whose query was given back."
   [store ctx datalog-query coarse-topics]
-  (let [{:keys [app-id session-id instaql-query instaql-query-eid v]} ctx
+  (let [{:keys [app-id session-id instaql-query-eid v]} ctx
         conn (app-conn store app-id)]
     (transact! "store/record-datalog-query-start!"
                conn
                [[:db.fn/call
                  (fn [db]
-                   (when (instaql-query-held? db session-id instaql-query instaql-query-eid)
+                   (when (records-run? db ctx)
                      (let [lookup-ref [:datalog-query/app-id+query [app-id datalog-query]]
                            existing-datalog-query (d/entity db lookup-ref)
                            datalog-query-eid (or (:db/id existing-datalog-query) -1)]
@@ -998,7 +1060,7 @@
                                     datalog-query
                                     {:keys [topics] :as _result}]
 
-  (let [{:keys [app-id session-id instaql-query instaql-query-eid]} ctx
+  (let [{:keys [app-id]} ctx
         conn (app-conn store app-id)
         lookup-ref [:datalog-query/app-id+query [app-id datalog-query]]
         links (topic-links topics)]
@@ -1007,7 +1069,7 @@
      conn
      [[:db.fn/call
        (fn [db]
-         (when (instaql-query-held? db session-id instaql-query instaql-query-eid)
+         (when (records-run? db ctx)
            (when-some [existing (d/entity db lookup-ref)]
              (cond-> [[:db/add (:db/id existing) :datalog-query/topics topics]]
                (seq links)
@@ -1486,12 +1548,16 @@
     (catch Throwable t
       (tracer/record-exception-span! t {:name "instaql-topic-should-remove-query?-error"}))))
 
+(defn- any-write-query? [db eid]
+  (= :any-write (first (:datalog-query/query (d/entity db eid)))))
+
 (defn filter-queries [app-id db iv-topics wal-record query-ids]
   (if-not (flags/toggled? :filter-query)
     query-ids
     (let [iql-topic-remove
           (remove (fn [eid]
-                    (instaql-topic-should-remove-query? app-id db wal-record eid))
+                    (and (not (any-write-query? db eid))
+                         (instaql-topic-should-remove-query? app-id db wal-record eid)))
                   query-ids)
           hardcoded-remove
           (remove (fn [eid]
