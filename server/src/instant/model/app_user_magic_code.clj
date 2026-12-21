@@ -7,13 +7,10 @@
    [instant.model.app :as app-model]
    [instant.model.app-user :as app-user-model]
    [instant.model.instant-user :as instant-user-model]
-   [instant.system-catalog :as system-catalog]
-   [instant.system-catalog-ops :refer [update-op]]
+   [instant.system-catalog-ops :as system-catalog-ops :refer [update-op]]
    [instant.util.crypt :as crypt-util]
    [instant.util.exception :as ex]
-   [instant.util.hsql :as uhsql]
-   [instant.util.string :refer [rand-num-str]]
-   [instant.util.tracer :as tracer])
+   [instant.util.string :refer [rand-num-str]])
   (:import
    (java.util Date UUID)))
 
@@ -86,42 +83,15 @@
                         :app-user-magic-code
                         {:args [params]}))))
 
-(def ^:private expired-q
-  (uhsql/preformat
-   {:select [:triples.app-id :triples.entity-id]
-    :from   :triples
-    :join   [:apps [:= :apps.id :triples.app-id]]
-    :where  [:and
-             [:= :triples.attr-id :?attr-id]
-             [:<
-              :triples.created-at
-              [:-
-               :?now-ms
-               [:* [:cast [:inline 60000] :bigint] [:coalesce :apps.magic-code-expiry-minutes :?default-expiry-minutes]]]]]}))
-
 (defn delete-expired!
   "Deletes every app's expired codes."
   ([] (delete-expired! (aurora/conn-pool :write)))
   ([conn]
-   (let [codes (sql/select ::delete-expired!
-                           conn
-                           (uhsql/formatp expired-q
-                                          {:attr-id (system-catalog/get-attr-id etype "id")
-                                           :now-ms (System/currentTimeMillis)
-                                           :default-expiry-minutes (flags/default-magic-code-expiry-minutes)}))]
-     (doseq [[app-id app-codes] (group-by :app_id codes)]
-       (try
-         (doseq [batch (partition-all 1000 app-codes)]
-           (update-op
-            conn
-            {:app-id app-id
-             :etype etype}
-            (fn [{:keys [delete-entities!]}]
-              (delete-entities! (map :entity_id batch)
-                                {:skip-app-status-write-check? true}))))
-         (catch Exception e
-           (tracer/record-exception-span! e {:name "app-user-magic-code/delete-expired-error"
-                                             :attributes {:app-id app-id}})))))))
+   (system-catalog-ops/delete-expired! conn
+                                       etype
+                                       [:coalesce
+                                        :apps.magic-code-expiry-minutes
+                                        (flags/default-magic-code-expiry-minutes)])))
 
 (comment
   (def instant-user (instant-user-model/get-by-email

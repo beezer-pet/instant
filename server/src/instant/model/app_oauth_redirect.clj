@@ -1,6 +1,6 @@
 (ns instant.model.app-oauth-redirect
   (:require [instant.jdbc.aurora :as aurora]
-            [instant.system-catalog-ops :refer [update-op]]
+            [instant.system-catalog-ops :as system-catalog-ops :refer [update-op]]
             [instant.util.crypt :as crypt-util])
   (:import
    (java.time Instant)
@@ -8,6 +8,8 @@
    (java.util Date)))
 
 (def etype "$oauthRedirects")
+
+(def expiry-minutes 10)
 
 (defn hash-uuid [uuid]
   (-> uuid
@@ -57,4 +59,11 @@
 (defn expired?
   ([oauth-redirect] (expired? (Instant/now) oauth-redirect))
   ([now {created-at :created_at}]
-   (> (.between ChronoUnit/MINUTES (Date/.toInstant created-at) now) 10)))
+   (> (.between ChronoUnit/MINUTES (Date/.toInstant created-at) now) expiry-minutes)))
+
+(defn delete-expired!
+  "Deletes every app's expired redirects."
+  ([] (delete-expired! (aurora/conn-pool :write)))
+  ([conn]
+   ;; `expired?` counts whole minutes
+   (system-catalog-ops/delete-expired! conn etype (inc expiry-minutes))))

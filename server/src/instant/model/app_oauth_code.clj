@@ -1,7 +1,7 @@
 (ns instant.model.app-oauth-code
   (:require [instant.auth.oauth :refer [verify-pkce!]]
             [instant.jdbc.aurora :as aurora]
-            [instant.system-catalog-ops :refer [update-op]]
+            [instant.system-catalog-ops :as system-catalog-ops :refer [update-op]]
             [instant.util.crypt :as crypt-util]
             [instant.util.exception :as ex])
   (:import
@@ -10,6 +10,8 @@
    (java.util Date)))
 
 (def etype "$oauthCodes")
+
+(def expiry-minutes 5)
 
 (defn create!
   ([params] (create! (aurora/conn-pool :write) params))
@@ -39,7 +41,7 @@
 (defn expired?
   ([oauth-redirect] (expired? (Instant/now) oauth-redirect))
   ([now {created-at :created_at}]
-   (> (.between ChronoUnit/MINUTES (Date/.toInstant created-at) now) 5)))
+   (> (.between ChronoUnit/MINUTES (Date/.toInstant created-at) now) expiry-minutes)))
 
 (defn consume!
   "Gets and deletes the oauth-code so that it can be used only once."
@@ -59,6 +61,13 @@
      (when (expired? oauth-code)
        (ex/throw-expiration-err! :app-oauth-code {:args [params]}))
      (verify-pkce! :app-oauth-code oauth-code verifier))))
+
+(defn delete-expired!
+  "Deletes every app's expired codes."
+  ([] (delete-expired! (aurora/conn-pool :write)))
+  ([conn]
+   ;; `expired?` counts whole minutes
+   (system-catalog-ops/delete-expired! conn etype (inc expiry-minutes))))
 
 ;; Don't add more get functions. We use lookup by code because we can lookup a hashed version
 ;; of the code in the db to prevent timing attacks.

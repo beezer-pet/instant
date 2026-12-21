@@ -1,14 +1,18 @@
 (ns instant.system-catalog-ops
   (:require
    [clojure.string :as string]
+   [honey.sql :as hsql]
    [instant.db.datalog :as d]
    [instant.db.instaql :as i]
    [instant.db.model.attr :as attr-model]
    [instant.db.model.attr-pat :as attr-pat]
    [instant.db.model.entity :as entity-model]
    [instant.db.transaction :as tx]
+   [instant.jdbc.sql :as sql]
+   [instant.system-catalog :as system-catalog]
    [instant.util.crypt :as crypt-util]
    [instant.util.instaql :refer [instaql-nodes->object-tree]]
+   [instant.util.tracer :as tracer]
    [instant.util.uuid :as uuid-util]
    [next.jdbc :as next-jdbc])
   (:import
@@ -254,6 +258,39 @@
         :get-entities-where
         (fn [where]
           (get-entities-where tx-conn app-id attrs etype where))}))))
+
+(defn delete-expired!
+  "Deletes every app's entities of the etype that were made longer ago than
+   `expiry-minutes`: a number or a honeysql expression over the app's row. An
+   app whose write fails is left to the next sweep."
+  [conn etype expiry-minutes]
+  (let [expired (sql/select ::delete-expired!
+                            conn
+                            (hsql/format
+                             {:select [:triples.app-id :triples.entity-id]
+                              :from   :triples
+                              :join   [:apps [:= :apps.id :triples.app-id]]
+                              :where  [:and
+                                       [:= :triples.attr-id (system-catalog/get-attr-id etype "id")]
+                                       [:<
+                                        :triples.created-at
+                                        [:-
+                                         (System/currentTimeMillis)
+                                         [:* [:cast [:inline 60000] :bigint] expiry-minutes]]]]}))]
+    (doseq [[app-id entities] (group-by :app_id expired)]
+      (try
+        (doseq [batch (partition-all 1000 entities)]
+          (update-op
+           conn
+           {:app-id app-id
+            :etype etype}
+           (fn [{:keys [delete-entities!]}]
+             (delete-entities! (map :entity_id batch)
+                               {:skip-app-status-write-check? true}))))
+        (catch Exception e
+          (tracer/record-exception-span! e {:name "system-catalog/delete-expired-error"
+                                            :attributes {:app-id app-id
+                                                         :etype etype}}))))))
 
 (defn query-op [conn-pool
                 {:keys [app-id

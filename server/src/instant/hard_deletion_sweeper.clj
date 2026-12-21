@@ -4,6 +4,8 @@
    [instant.custodian :as custodian]
    [instant.flags :as flags]
    [instant.model.app :as app-model]
+   [instant.model.app-oauth-code :as app-oauth-code-model]
+   [instant.model.app-oauth-redirect :as app-oauth-redirect-model]
    [instant.model.app-user-magic-code :as app-user-magic-code-model]
    [instant.util.date :as date-util]
    [instant.util.lang :as lang]
@@ -37,6 +39,16 @@
 ;; ----------
 ;; Sweep
 
+(defn- delete-expired! []
+  (doseq [[etype delete!] {app-user-magic-code-model/etype app-user-magic-code-model/delete-expired!
+                           app-oauth-code-model/etype app-oauth-code-model/delete-expired!
+                           app-oauth-redirect-model/etype app-oauth-redirect-model/delete-expired!}]
+    (try
+      (delete!)
+      (catch Exception e
+        (tracer/record-exception-span! e {:name "hard-deletion-sweeper/delete-expired-error"
+                                          :attributes {:etype etype}})))))
+
 (defn handle-sweep [_]
   (when-not (flags/failing-over?)
     (tracer/with-span! {:name "hard-deletion-sweeper/sweep"}
@@ -55,7 +67,7 @@
             (custodian/enqueue-attr-deletion! {:app-id app_id :attr-id id}))
           (doseq [{:keys [id]} apps-to-delete]
             (custodian/enqueue-app-deletion! {:app-id id})))
-        (app-user-magic-code-model/delete-expired!)))))
+        (delete-expired!)))))
 
 (defn start []
   (tracer/record-info! {:name "app-deletion-sweeper/schedule"})
